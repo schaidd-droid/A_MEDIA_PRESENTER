@@ -75,6 +75,8 @@ jobs:
             --collect-all pymupdf `
             --collect-all sounddevice `
             --hidden-import mpv `
+            --hidden-import PySide6.QtOpenGL `
+            --hidden-import PySide6.QtOpenGLWidgets `
             A_Media_Presenter.py
 
       - name: Smoke test (--versao)
