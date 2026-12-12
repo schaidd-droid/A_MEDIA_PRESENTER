@@ -8,13 +8,15 @@ eventos, não é um produto comercial acabado.
 
 ## Recursos principais
 
-- **Transição PVW → PGM estilo vMix/OBS** (novidade da v2.0.0):
+- **Transição PVW → PGM estilo vMix/OBS** (v2.0.0, refinada na v2.1.0):
   - **FADE** com crossfade real composto na placa de vídeo, para qualquer
     combinação (imagem ↔ imagem, imagem ↔ vídeo, vídeo ↔ vídeo, slides/PDF);
   - **fader manual horizontal** sob os monitores: arrastar mistura ao vivo,
     soltar depois da metade completa a transição, antes volta sem cortar;
   - **DIP** (pelo preto), **CUT** e **FTB** (fade to black);
-  - áudio em crossfade acompanhando a transição.
+  - áudio em crossfade acompanhando a transição;
+  - vídeos/fotos de celular (rotação no metadado/EXIF) entram em pé
+    na transição, sem quadro deitado.
 - **Playlist** com miniaturas e duração, marcas IN/OUT, auto-next e loop.
 - **Inputs** numerados (tiles estilo vMix) com envio rápido para PVW/PGM.
 - **Modo PPT**: slides/PDF em sequência com fade entre páginas.
@@ -25,6 +27,8 @@ eventos, não é um produto comercial acabado.
 - **Cronômetro/relógio** de apresentador embutido.
 - **Assistente de IA local** opcional (Ollama).
 - Medidores de áudio (VU), projetos salvos em JSON e autosave de emergência.
+- **Configurações do operador persistem** entre aberturas (modo e duração
+  da transição, volumes, formato do telão, auto próximo/loop etc.).
 
 ## Baixar a build pronta (Windows)
 
@@ -35,8 +39,8 @@ eventos, não é um produto comercial acabado.
    - Na primeira vez o Windows SmartScreen pode avisar: clique em
      **Mais informações → Executar assim mesmo**.
    - A build já inclui libmpv, ffmpeg e yt-dlp — não precisa instalar nada.
-   - Opcional: coloque um `a_media_presenter_logo.png` ao lado do `.exe`
-     para exibir sua logo no topo do programa.
+   - A logo e o ícone já vão empacotados. Se quiser trocar a logo do topo,
+     coloque um `a_media_presenter_logo.png` ao lado do `.exe`.
 
 ## Rodar do código-fonte (Windows)
 

@@ -3,7 +3,10 @@
 PySide6
 # Motor de vídeo (precisa também da libmpv-2.dll ao lado do programa)
 python-mpv
-# Crossfade de vídeo, capas/miniaturas
+# Decoder do fader de transição (FFmpeg): seek preciso, rotação de
+# celular tratada. Sem ele, o fader usa o OpenCV como reserva.
+av
+# Crossfade de vídeo (reserva), capas/miniaturas
 opencv-python
 numpy
 # PDF/slides
@@ -14,4 +17,3 @@ sounddevice
 # Opcionais (o programa funciona sem; instale só se for usar o recurso):
 # ollama   # assistente de IA local (requer o app Ollama + modelo baixado)
 # vosk     # legendas automáticas offline (requer modelo do Vosk)
-# av       # PyAV: envelope de VU alternativo (o ffmpeg já cobre)

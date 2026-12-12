@@ -3,6 +3,29 @@
 A Media Presenter
 Studio de mídia com MPV (PVW | Controles | PGM | TELÃO)
 
+v2.1.0 — Polimento final (transição mais macia + acabamento):
+- Transição: curva cúbica suave (menos "segura nas pontas" que a
+  quintica em fades curtos), tick casado com a taxa da tela, overlay
+  continua tocando o vídeo que entra enquanto o MPV assume (sem
+  congelar no fim), saída do overlay só com o quadro confirmado
+  (micro-fade só se o MPV demorar), pré-decodificação antes de
+  mostrar o overlay, relógio da fonte que sai alinhado ao PGM real
+  (sem pulo de movimento no início), menos trabalho por tick na GUI
+  (raise/UI/áudio com throttle), fader manual com resposta imediata
+  ao mouse e suavização por tempo.
+- Decoder do fader: PyAV (FFmpeg) como caminho principal — seek
+  preciso, pts exatos, rotação de celular tratada — com fallback
+  automático para OpenCV (que também ganhou rotação explícita).
+  Fotos com EXIF de orientação entram em pé no crossfade.
+- Configurações do operador persistem entre aberturas (transição,
+  duração do fade, Fade PPT, volumes, formato do telão, auto
+  próximo/loop, FTB, fade de música) no config.json existente.
+- Logo/ícone do Alan empacotados na build (janela, barra de
+  tarefas e arquivo .exe).
+- Log nos excepts de mídia/playlist/inputs/telão que escondiam
+  falhas do operador; revisão dos fluxos principais.
+- Workflow do Windows nas actions atuais (Node 24).
+
 v2.0.0 — Fader de transição estilo vMix/OBS:
 - Crossfade real PVW→PGM composto na GPU (QOpenGLWidget + shader,
   com fallback raster QPainter) para imagem/vídeo/PDF em qualquer
@@ -26,7 +49,7 @@ v2.0.0 — Fader de transição estilo vMix/OBS:
   oculta --versao.
 """
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 import os
 import sys
@@ -44,15 +67,38 @@ import threading
 import collections
 from pathlib import Path
 
+_LOG_RL_LAST = {}
+def log_rate_limited(tag, err, interval=5.0):
+    """Log de falha repetida (tick/sync) sem inundar o console: 1x/intervalo por tag."""
+    try:
+        now = time.time()
+        if now - _LOG_RL_LAST.get(tag, 0.0) >= interval:
+            _LOG_RL_LAST[tag] = now
+            print(f"[{tag}]", err)
+    except Exception:
+        pass
+
 # OpenCV é opcional: usado apenas para crossfade visual real entre vídeos.
 try:
-    import cv2
     import numpy as np
-    CV2_OK = True
+except Exception:
+    np = None
+try:
+    import cv2
+    CV2_OK = np is not None
 except Exception:
     cv2 = None
-    np = None
     CV2_OK = False
+
+# PyAV (bindings do FFmpeg) é o decoder preferido do fader de transição:
+# seek preciso, pts exatos e rotação de celular tratada. Sem ele, o
+# fader usa o OpenCV; sem os dois, cai para o caminho antigo.
+try:
+    import av as _av
+    PYAV_OK = True
+except Exception:
+    _av = None
+    PYAV_OK = False
 
 def _app_dirs_for_dll():
     """Pastas onde o app procura libmpv (script, exe, _MEIPASS, Documents)."""
@@ -345,7 +391,8 @@ def create_mpv_aux():
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal, QSize, QThread, QTime, QPoint, QUrl, QRect, QElapsedTimer, QObject
 from PySide6.QtGui import (
     QFont, QFontMetrics, QKeySequence, QShortcut, QPixmap, QIcon, QImage,
-    QGuiApplication, QPainter, QColor, QLinearGradient, QPalette, QBrush, QPen
+    QImageReader, QGuiApplication, QPainter, QColor, QLinearGradient,
+    QPalette, QBrush, QPen
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame,
@@ -468,8 +515,8 @@ class StudioAspectMotor:
         try:
             if studio._telao_is_open():
                 w, h = cls.window_size(studio.output_window)
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioAspectMotor.apply_all_studio", e)
         if w < 16 or h < 16:
             try:
                 idx = studio._preferred_telao_monitor_index()
@@ -490,8 +537,8 @@ class StudioAspectMotor:
             studio.output_window.aspect.set_still_mode(mode)
             if getattr(studio.output_window.aspect, "_mode", "") == "still":
                 studio.output_window.aspect._layout_child(defer_video=False)
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioAspectMotor.apply_all_studio", e)
 
         # --- PGM (sempre, mesmo sem PVW) ---
         try:
@@ -503,8 +550,8 @@ class StudioAspectMotor:
             studio.pgm_aspect.set_still_mode(mode)
             if getattr(studio.pgm_aspect, "_mode", "") == "still":
                 studio.pgm_aspect._layout_child(defer_video=False)
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioAspectMotor.apply_all_studio", e)
 
         # --- PVW (só se houver algo carregado) ---
         try:
@@ -513,8 +560,8 @@ class StudioAspectMotor:
                 studio.pvw.set_aspect(mode, max(2, pv.width()), max(2, pv.height()))
                 try:
                     studio.pvw_aspect.set_still_mode(mode)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioAspectMotor.apply_all_studio", e)
         except Exception as e:
             print("[aspect:pvw]", e)
 
@@ -529,20 +576,20 @@ class StudioAspectMotor:
                         deck.set_aspect(mode, w2, h2)
                     try:
                         win.aspect.set_still_mode(mode)
-                    except Exception:
-                        pass
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                    except Exception as e:
+                        log_rate_limited("StudioAspectMotor.apply_all_studio", e)
+                except Exception as e:
+                    log_rate_limited("StudioAspectMotor.apply_all_studio", e)
+        except Exception as e:
+            log_rate_limited("StudioAspectMotor.apply_all_studio", e)
 
         if force_bind:
             for deck in (getattr(studio, "pgm", None), getattr(studio, "output", None)):
                 try:
                     if deck is not None and hasattr(deck, "_bind"):
                         deck._bind(force=False)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioAspectMotor.apply_all_studio", e)
         return mode
 
 
@@ -1039,24 +1086,31 @@ class CaptionCanvas(QWidget):
             p.end()
             return
 
-        def draw_line(text, y):
-            words = text.split()
-            line = ""
-            for w in words:
+        def wrap_lines(text):
+            """Quebra a frase em quantas linhas couberem (nada é truncado)."""
+            out, line = [], ""
+            for w in str(text).split():
                 trial = (line + " " + w).strip()
-                if fm.horizontalAdvance(trial) <= max_w:
-                    line = trial
+                if line and fm.horizontalAdvance(trial) > max_w:
+                    out.append(line)
+                    line = w
                 else:
-                    break
-            if not line:
-                line = text
+                    line = trial
+            if line:
+                out.append(line)
+            return out or [""]
+
+        def draw_line(text, y):
             p.setPen(QColor(0, 0, 0, 200))
-            p.drawText(safe + 2, y + 2, max_w, line_h, Qt.AlignHCenter | Qt.AlignVCenter, line)
+            p.drawText(safe + 2, y + 2, max_w, line_h, Qt.AlignHCenter | Qt.AlignVCenter, text)
             p.setPen(self._fg)
-            p.drawText(safe, y, max_w, line_h, Qt.AlignHCenter | Qt.AlignVCenter, line)
+            p.drawText(safe, y, max_w, line_h, Qt.AlignHCenter | Qt.AlignVCenter, text)
 
         if self._tv_mode:
-            rows = show[-self._tv_rows:]
+            rows = []
+            for r in show:
+                rows.extend(wrap_lines(r))
+            rows = rows[-max(1, self._tv_rows):]
             block_h = line_h * len(rows) + 16
             top = self.height() - safe - block_h
             if self._box:
@@ -1069,7 +1123,10 @@ class CaptionCanvas(QWidget):
             return
 
         y = self.height() - safe - int(self._offset % line_h)
-        for text in reversed(show):
+        flat = []
+        for text in show:
+            flat.extend(wrap_lines(text))
+        for text in reversed(flat):
             if y < -line_h:
                 break
             draw_line(text, y)
@@ -2026,8 +2083,8 @@ class PgmTelaoMotor:
             studio._seeking_pgm = True
             try:
                 pgm.set_time(t_ms, exact=True)
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("PgmTelaoMotor.seek_pair", e)
 
             def _finish():
                 try:
@@ -2046,27 +2103,27 @@ class PgmTelaoMotor:
                             )
                         ):
                             out.set_time(actual, exact=False)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.seek_pair", e)
                     if resume is True:
                         try:
                             cls.transport(studio, "play")
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            log_rate_limited("PgmTelaoMotor.seek_pair", e)
                     elif resume is False:
                         try:
                             cls.transport(studio, "pause")
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            log_rate_limited("PgmTelaoMotor.seek_pair", e)
                 finally:
                     try:
                         studio._pgm_telao_pushing = False
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.seek_pair", e)
                     try:
                         studio._seeking_pgm = False
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.seek_pair", e)
                     # janela curta: só rate, sem rajada de seeks
                     studio._sync_after_user_seek_until = time.time() + 2.0
                     studio._last_telao_seek_ts = time.time()
@@ -2099,8 +2156,8 @@ class PgmTelaoMotor:
             if same:
                 try:
                     out.set_rate(rate)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("PgmTelaoMotor.push_video", e)
                 try:
                     ot = max(0, int(out.time() or 0))
                 except Exception:
@@ -2109,23 +2166,23 @@ class PgmTelaoMotor:
                 if abs(ot - int(t0_ms or 0)) > 180:
                     try:
                         out.set_time(int(t0_ms or 0), exact=False)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.push_video", e)
                 if was_playing:
                     try:
                         if not out.is_playing():
                             out.play()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.push_video", e)
                 else:
                     try:
                         out.pause()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.push_video", e)
                 try:
                     studio.output_state.setText("TELÃO: ONLINE")
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("PgmTelaoMotor.push_video", e)
                 studio._start_pgm_telao_clock_sync()
                 QTimer.singleShot(80, lambda: setattr(studio, "_pgm_telao_pushing", False))
                 return True
@@ -2134,46 +2191,46 @@ class PgmTelaoMotor:
             try:
                 if getattr(studio.output_window.aspect, "_mode", "") != "video":
                     studio.output_window.aspect.show_video()
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("PgmTelaoMotor.push_video", e)
             ok = out.load(path, autoplay=bool(was_playing), start_ms=int(t0_ms or 0))
             if not ok:
                 studio._pgm_telao_pushing = False
                 return False
             try:
                 out.set_rate(rate)
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("PgmTelaoMotor.push_video", e)
             if not was_playing:
                 try:
                     out.pause()
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("PgmTelaoMotor.push_video", e)
             try:
                 studio.output_state.setText("TELÃO: ONLINE")
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("PgmTelaoMotor.push_video", e)
             studio._start_pgm_telao_clock_sync()
 
             def _settle():
                 try:
                     out.set_rate(float(rate))
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("PgmTelaoMotor.push_video", e)
                 # não faz hard-seek aqui: load já posicionou (2ª piscada)
                 if was_playing:
                     try:
                         if not out.is_playing():
                             out.play()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.push_video", e)
                 studio._pgm_telao_pushing = False
 
             QTimer.singleShot(90, _settle)
             try:
                 studio._mirror_pgm_to_all_telao_extras(path)
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("PgmTelaoMotor.push_video", e)
             return True
         return False
 
@@ -2190,34 +2247,34 @@ class PgmTelaoMotor:
             if action == "play":
                 try:
                     pgm.play()
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("PgmTelaoMotor.transport", e)
                 if open_t:
                     try:
                         out.set_rate(float(getattr(studio, "current_rate", 1.0) or 1.0))
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.transport", e)
                     try:
                         pt = int(pgm.time() or 0)
                         ot = int(out.time() or 0)
                         if abs(pt - ot) > 180:
                             out.set_time(pt, exact=False)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.transport", e)
                     try:
                         out.play()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.transport", e)
             elif action == "pause":
                 try:
                     pgm.pause()
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("PgmTelaoMotor.transport", e)
                 if open_t:
                     try:
                         out.pause()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("PgmTelaoMotor.transport", e)
             return True
         return False
 
@@ -2328,12 +2385,12 @@ class InputTileWidget(QFrame):
             motor.set_aspect_mode(self.num, mode)
             try:
                 st._set_media_format(self.path, mode)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[InputTileWidget._on_aspect]", e)
             try:
                 st.inputs_status.setText("Input %d · formato %s" % (self.num, mode))
-            except Exception:
-                pass
+            except Exception as e:
+                print("[InputTileWidget._on_aspect]", e)
             # se a mídia já está no PVW/PGM, reaplica só nela
             try:
                 path = self.path
@@ -2343,12 +2400,12 @@ class InputTileWidget(QFrame):
                     st._inputs_schedule_format("pgm", mode)
                     if st._telao_is_open():
                         st._inputs_schedule_format("output", mode)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[InputTileWidget._on_aspect]", e)
             try:
                 st._inputs_sync_aspect_combo_from_selection(self.num)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[InputTileWidget._on_aspect]", e)
         except Exception as e:
             print("[input tile aspect]", e)
 
@@ -2507,8 +2564,8 @@ class PlaylistTileWidget(QFrame):
                     st._inputs_schedule_format("pgm", mode)
                     if st._telao_is_open():
                         st._inputs_schedule_format("output", mode)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[PlaylistTileWidget._on_aspect]", e)
         except Exception as e:
             print("[playlist tile aspect]", e)
 
@@ -2729,8 +2786,9 @@ def media_kind(path):
         return "crono_pip"
     if s.startswith("crono://"):
         return "crono"
-    # path pode ser "arquivo.pdf#3" (página 3)
-    base = s.split("#")[0]
+    # path pode ser "arquivo.pdf#3" (página 3); '#' em nome comum
+    # ("culto #1.mp4") NÃO é página.
+    base, _pg = split_media_ref(s)
     ext = Path(base).suffix.lower()
     if ext in VIDEO_EXTS:
         return "video"
@@ -2744,14 +2802,16 @@ def media_kind(path):
 
 
 def split_media_ref(ref):
-    """Retorna (caminho_arquivo, pagina_0based ou None)."""
+    """Retorna (caminho_arquivo, pagina_0based ou None).
+
+    Só trata "#n" como página quando n é número e a base é PDF/slide;
+    assim "culto #1.mp4" continua sendo um vídeo comum.
+    """
     s = str(ref)
     if "#" in s:
         base, pg = s.rsplit("#", 1)
-        try:
+        if pg.isdigit() and Path(base).suffix.lower() in (PDF_EXTS | SLIDE_EXTS):
             return base, max(0, int(pg))
-        except Exception:
-            return base, 0
     return s, None
 
 
@@ -3204,17 +3264,38 @@ class YtDownloadWorker(QThread):
 
     def cancel(self):
         self._cancel = True
+        self._kill_proc()
+
+    def _kill_proc(self):
+        """Encerra yt-dlp (e o ffmpeg filho via pipe) sem deixar órfão."""
+        proc = self._proc
+        if proc is None:
+            return
         try:
-            if self._proc and self._proc.poll() is None:
-                self._proc.terminate()
-        except Exception:
-            pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+        except Exception as e:
+            print("[yt cancel]", e)
 
     def run(self):
         import subprocess
         import re
         if not self.url:
             self.failed.emit("Cole um link público (YouTube, Vimeo, TikTok, Instagram, Facebook, X/Twitter, etc.).")
+            return
+        if not self.url.lower().startswith(("http://", "https://")):
+            self.failed.emit("Link inválido: cole um endereço http:// ou https:// completo.")
             return
         cmd_base = _find_ytdlp_cmd()
         if not cmd_base:
@@ -3243,7 +3324,7 @@ class YtDownloadWorker(QThread):
             "--merge-output-format", "mp4",
             "-o", outtmpl,
             "--no-mtime",
-            self.url,
+            "--", self.url,
         ]
         flags = 0
         if sys.platform == "win32":
@@ -3262,10 +3343,7 @@ class YtDownloadWorker(QThread):
             pct_re = re.compile(r"(\d{1,3}(?:\.\d+)?)%")
             for line in self._proc.stdout:
                 if self._cancel:
-                    try:
-                        self._proc.terminate()
-                    except Exception:
-                        pass
+                    self._kill_proc()
                     self.failed.emit("Download cancelado.")
                     return
                 line = (line or "").strip()
@@ -3302,16 +3380,11 @@ class YtDownloadWorker(QThread):
                 if rp not in before and p.stat().st_size > 1024:
                     candidates.append(p)
             if not candidates:
-                # pega o mais recente de vídeo na pasta
-                vids = [
-                    p for p in Path(self.out_dir).glob("*")
-                    if p.is_file() and p.suffix.lower() in VIDEO_EXTS and p.stat().st_size > 1024
-                ]
-                vids.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-                if vids:
-                    candidates = [vids[0]]
-            if not candidates:
-                self.failed.emit("Download terminou, mas o arquivo de vídeo não foi encontrado na pasta.")
+                # Sem arquivo novo: provavelmente já existia na pasta.
+                # NÃO pegar "o vídeo mais recente qualquer" (vídeo errado).
+                self.failed.emit(
+                    "Nenhum arquivo novo foi baixado (o vídeo pode já estar na pasta de downloads). "
+                    "Confira a pasta ou apague o arquivo antigo e tente de novo.")
                 return
             # prefere mp4
             candidates.sort(key=lambda p: (0 if p.suffix.lower() == ".mp4" else 1, -p.stat().st_mtime))
@@ -4440,20 +4513,20 @@ class PlaylistWidget(QListWidget):
                 raw = bytes(md.data("application/x-amp-input-path")).decode("utf-8", errors="ignore")
                 for line in raw.split("\n"):
                     _add(line)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[PlaylistWidget.dropEvent]", e)
         try:
             if not paths and md.hasUrls():
                 for u in md.urls():
                     _add(u.toLocalFile())
-        except Exception:
-            pass
+        except Exception as e:
+            print("[PlaylistWidget.dropEvent]", e)
         try:
             if not paths and md.hasText():
                 for line in str(md.text()).splitlines():
                     _add(line)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[PlaylistWidget.dropEvent]", e)
 
         if paths:
             try:
@@ -5355,8 +5428,8 @@ class MPVDeck:
         try:
             try:
                 self.surface.setAttribute(Qt.WA_NativeWindow, True)
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("MPVDeck._bind", e)
             w = max(1, int(self.surface.width()))
             h = max(1, int(self.surface.height()))
             wid = int(self.surface.winId())
@@ -5379,8 +5452,8 @@ class MPVDeck:
                 try:
                     was_playing = bool(self.is_playing())
                     tpos = float(self.time() or 0) / 1000.0
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("MPVDeck._bind", e)
                 self._create_player(force_wid=True)
                 self._apply_audio_state()
                 if path:
@@ -5389,12 +5462,12 @@ class MPVDeck:
                         if tpos > 0.05:
                             try:
                                 self.player.time_pos = tpos
-                            except Exception:
-                                pass
+                            except Exception as e:
+                                log_rate_limited("MPVDeck._bind", e)
                         if not was_playing:
                             self.pause()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("MPVDeck._bind", e)
                 # reaplicar Fit/Stretch após recriar o player (senão TELÃO volta ao padrão)
                 try:
                     am = getattr(self, "_aspect_mode", None)
@@ -5404,8 +5477,8 @@ class MPVDeck:
                             getattr(self, "_aspect_w", 0) or w,
                             getattr(self, "_aspect_h", 0) or h,
                         )
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("MPVDeck._bind", e)
             else:
                 self._last_wid = wid
         except Exception as e:
@@ -5436,20 +5509,20 @@ class MPVDeck:
                     self._vu_meter_on = False
                     self._vu_cache = 0.0
                     self.enable_vu_meter()
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("MPVDeck.load", e)
             if start_ms is not None and int(start_ms) > 0:
                 try:
                     self.player.command("seek", float(start_ms) / 1000.0, "absolute")
                 except Exception:
                     try:
                         self.player.time_pos = max(0.0, float(start_ms) / 1000.0)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("MPVDeck.load", e)
             try:
                 self.player.pause = not bool(autoplay)
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("MPVDeck.load", e)
             try:
                 am = getattr(self, "_aspect_mode", None)
                 if am:
@@ -5459,11 +5532,11 @@ class MPVDeck:
                         try:
                             aw = max(aw, int(self.surface.width()) or 0)
                             ah = max(ah, int(self.surface.height()) or 0)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            log_rate_limited("MPVDeck.load", e)
                     self.set_aspect(am, aw, ah)
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("MPVDeck.load", e)
             return True
         except Exception as e:
             print(f"[MPV:{self.name}] load:", e)
@@ -5501,13 +5574,13 @@ class MPVDeck:
             if not autoplay or gen != self._load_gen:
                 try:
                     self.player.pause = True
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("MPVDeck.load_mrl", e)
             else:
                 try:
                     self.player.pause = False
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("MPVDeck.load_mrl", e)
             return True
         except Exception as e:
             print(f"[MPV:{self.name}] load_mrl:", e)
@@ -5518,16 +5591,16 @@ class MPVDeck:
             return
         try:
             self.player.pause = False
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("MPVDeck.play", e)
 
     def pause(self):
         if not self._ok():
             return
         try:
             self.player.pause = True
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("MPVDeck.pause", e)
 
     def stop(self):
         if not self._ok():
@@ -5537,14 +5610,14 @@ class MPVDeck:
         except Exception:
             try:
                 self.player.pause = True
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("MPVDeck.stop", e)
         self.media_path = None
         try:
             # força buffer preto no vo
             self.player["background"] = "0.0/0.0/0.0/1.0"
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("MPVDeck.stop", e)
 
 
     def warm_buffer(self, min_secs=2.0, timeout_ms=3000):
@@ -5612,17 +5685,17 @@ class MPVDeck:
             ms = max(0, int(at_ms or 0))
             try:
                 self.player.mute = True
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("MPVDeck.show_first_frame", e)
             try:
                 self.player.pause = False
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("MPVDeck.show_first_frame", e)
             if ms > 0:
                 try:
                     self.player.time_pos = ms / 1000.0
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("MPVDeck.show_first_frame", e)
             self.pause()
             self._apply_audio_state()
         except Exception as e:
@@ -5749,8 +5822,8 @@ class MPVDeck:
                     except Exception:
                         try:
                             self.player.command("seek", sec, "absolute")
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            log_rate_limited("MPVDeck.set_time", e)
             self._last_time_ms = int(sec * 1000)
             self._seek_guard_until = time.time() + (1.6 if exact else 0.4)
         except Exception as e:
@@ -5811,8 +5884,8 @@ class MPVDeck:
                 rate = 1.0
             rate = max(0.25, min(4.0, rate))
             self.player.speed = rate
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("MPVDeck.set_rate", e)
 
     def set_aspect(self, mode, window_w=0, window_h=0):
         """Fit = proporção original; Stretch = preenche o quadro (vídeo MPV).
@@ -5969,25 +6042,25 @@ class OutputWindow(QMainWindow):
         super().resizeEvent(event)
         try:
             self.aspect._layout_child()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[OutputWindow.resizeEvent]", e)
         if callable(self._on_geometry_change):
             try:
                 self._on_geometry_change()
-            except Exception:
-                pass
+            except Exception as e:
+                print("[OutputWindow.resizeEvent]", e)
 
     def showEvent(self, event):
         super().showEvent(event)
         try:
             self.aspect._layout_child()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[OutputWindow.showEvent]", e)
         if callable(self._on_geometry_change):
             try:
                 self._on_geometry_change()
-            except Exception:
-                pass
+            except Exception as e:
+                print("[OutputWindow.showEvent]", e)
 
     def move_to_screen(self, idx, fullscreen=True, soft=False):
         """TELÃO limpo: coloca a janela no monitor e, se pedido, fullscreen.
@@ -6006,17 +6079,17 @@ class OutputWindow(QMainWindow):
         try:
             if self.isFullScreen():
                 self.showNormal()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[OutputWindow.move_to_screen]", e)
 
         try:
             self.setGeometry(geo)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[OutputWindow.move_to_screen]", e)
         try:
             self.setScreen(target)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[OutputWindow.move_to_screen]", e)
 
         if fullscreen:
             self.showFullScreen()
@@ -6028,12 +6101,12 @@ class OutputWindow(QMainWindow):
             self.setGeometry(geo)
             if fullscreen and not self.isFullScreen():
                 self.showFullScreen()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[OutputWindow.move_to_screen]", e)
         try:
             self.raise_()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[OutputWindow.move_to_screen]", e)
 
     def _lock_fullscreen(self, geo, target):
         try:
@@ -6041,12 +6114,12 @@ class OutputWindow(QMainWindow):
             if target is not None:
                 try:
                     self.setScreen(target)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[OutputWindow._lock_fullscreen]", e)
             if not self.isFullScreen():
                 self.showFullScreen()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[OutputWindow._lock_fullscreen]", e)
 
 
 
@@ -6164,6 +6237,27 @@ class FrameCrossfadeEngine:
         self.last_decode_t = 0.0
         self.target_start_ms = 0.0
         self.running = False
+        self._rot_a = 0
+        self._rot_b = 0
+
+    @staticmethod
+    def _open_cap(path):
+        """VideoCapture com rotação de celular tratada.
+
+        Retorna (cap, rot_manual): se o backend não aplicar o
+        metadado de rotação, rot_manual diz como girar cada quadro.
+        """
+        cap = cv2.VideoCapture(str(split_media_ref(path)[0]))
+        rot = 0
+        try:
+            meta = float(cap.get(cv2.CAP_PROP_ORIENTATION_META) or 0)
+            cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+            auto_on = float(cap.get(cv2.CAP_PROP_ORIENTATION_AUTO) or 0) >= 1.0
+            if meta and not auto_on:
+                rot = (360 - int(round(meta))) % 360
+        except Exception:
+            pass
+        return cap, rot
 
     def _make_label(self, parent):
         if parent is None:
@@ -6214,8 +6308,8 @@ class FrameCrossfadeEngine:
             return False
         try:
             self.stop()
-            self.cap_a = cv2.VideoCapture(str(split_media_ref(old_path)[0]))
-            self.cap_b = cv2.VideoCapture(str(split_media_ref(new_path)[0]))
+            self.cap_a, self._rot_a = self._open_cap(old_path)
+            self.cap_b, self._rot_b = self._open_cap(new_path)
             if not self.cap_a.isOpened() or not self.cap_b.isOpened():
                 self.stop()
                 return False
@@ -6243,8 +6337,12 @@ class FrameCrossfadeEngine:
             if not ok_a or frame_a is None or not ok_b or frame_b is None:
                 self.stop()
                 return False
-            self.last_a = self._prepare_frame(frame_a)
-            self.last_b = self._prepare_frame(frame_b)
+            self.last_a = self._prepare_frame(
+                _fader_rotate_array(frame_a, self._rot_a) if self._rot_a else frame_a
+            )
+            self.last_b = self._prepare_frame(
+                _fader_rotate_array(frame_b, self._rot_b) if self._rot_b else frame_b
+            )
             self.mode = str(mode or "FADE").upper()
             self.duration_ms = max(250.0, min(5000.0, float(duration_ms or 800)))
             self.t0 = time.perf_counter()
@@ -6306,9 +6404,13 @@ class FrameCrossfadeEngine:
             ok_a, a = self.cap_a.read()
             ok_b, b = self.cap_b.read()
             if ok_a and a is not None:
-                self.last_a = self._prepare_frame(a)
+                self.last_a = self._prepare_frame(
+                    _fader_rotate_array(a, self._rot_a) if self._rot_a else a
+                )
             if ok_b and b is not None:
-                self.last_b = self._prepare_frame(b)
+                self.last_b = self._prepare_frame(
+                    _fader_rotate_array(b, self._rot_b) if self._rot_b else b
+                )
             self.last_decode_t = now
         frame = self._blend(self.last_a, self.last_b, self._smooth(p))
         qi = self._to_qimage(frame) if frame is not None else None
@@ -6578,24 +6680,43 @@ FADER_MIN_MS = 120
 FADER_MAX_MS = 5000
 FADER_MAX_W = 1920          # teto de decodificação (documentado)
 FADER_PREPARE_TIMEOUT_MS = 900
-FADER_HOLD_TIMEOUT_MS = 350
+# Pré-decodificação: só mostra o overlay com um mínimo de quadros
+# adiantados (ou após este teto de espera) p/ não faltar quadro no meio.
+FADER_PREBUFFER_MS = 140
+FADER_PREBUFFER_MAX_WAIT_MS = 320
+# Espera do MPV assumir por baixo do overlay (que continua tocando o
+# vídeo que entra); timeout maior que o da v2.0.0 porque o overlay
+# não congela mais — flash é pior que segurar um pouco.
+FADER_HOLD_TIMEOUT_MS = 750
+FADER_RELEASE_FADE_MS = 80  # micro-fade do overlay só no timeout
 FADER_KINDS = ("video", "image", "pdf", "slide")
 
 
 def fader_smootherstep(t):
-    """Curva quintica 6t^5-15t^4+10t^3: derivada zero nas pontas.
-
-    É o 'movimento macio' do vMix/OBS: acelera e desacelera sem
-    degrau no início nem no fim da transição.
-    """
+    """Curva quintica 6t^5-15t^4+10t^3: derivada zero nas pontas."""
     t = max(0.0, min(1.0, float(t)))
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+
+def fader_ease(t):
+    """Curva do crossfade automático: cúbica suave 3t^2-2t^3.
+
+    Escolha v2.1.0: a quintica (smootherstep) tem derivada máxima
+    1,875 no centro e 'segura' demais nas pontas em fades curtos
+    (500 ms) — a mistura parece demorar a começar e correr no meio.
+    A cúbica tem derivada máxima 1,5, derivada zero nas pontas
+    (sem degrau) e velocidade mais uniforme, mais perto da sensação
+    do Fade do vMix. Alpha continua em espaço sRGB (como vMix/OBS
+    compõem); sem correção gama p/ GL e raster ficarem idênticos.
+    """
+    t = max(0.0, min(1.0, float(t)))
+    return t * t * (3.0 - 2.0 * t)
 
 
 def fader_weights(mode, p, manual=False):
     """Pesos (saindo, entrando, alpha_ui) para progresso p em 0..1.
 
-    FADE automático: alpha = smootherstep(p) (crossfade real).
+    FADE automático: alpha = fader_ease(p) (crossfade real).
     FADE manual: alpha = p (a mão é a curva, sem atraso).
     DIP: sai para preto na 1ª metade, entra do preto na 2ª;
     no meio os dois pesos são 0 (preto de verdade).
@@ -6603,9 +6724,9 @@ def fader_weights(mode, p, manual=False):
     p = max(0.0, min(1.0, float(p)))
     if str(mode or "FADE").upper() == "DIP":
         if p < 0.5:
-            return (1.0 - fader_smootherstep(p * 2.0), 0.0, p)
-        return (0.0, fader_smootherstep((p - 0.5) * 2.0), p)
-    a = p if manual else fader_smootherstep(p)
+            return (1.0 - fader_ease(p * 2.0), 0.0, p)
+        return (0.0, fader_ease((p - 0.5) * 2.0), p)
+    a = p if manual else fader_ease(p)
     return (1.0 - a, a, a)
 
 
@@ -6656,12 +6777,36 @@ class _FaderStillSource:
         return False
 
 
+def _fader_rotate_array(arr, rotation_deg):
+    """Gira o quadro (numpy HxWxC) p/ a orientação de exibição.
+
+    rotation_deg é o ângulo do metadado (PyAV frame.rotation /
+    equivalente): 90 -> gira 90° anti-horário, 270 -> horário.
+    Mapeamento conferido empiricamente contra o MPV/OpenCV auto.
+    """
+    try:
+        r = int(round(float(rotation_deg or 0))) % 360
+    except Exception:
+        return arr
+    if r == 90:
+        return np.ascontiguousarray(np.rot90(arr, 1))
+    if r == 180:
+        return np.ascontiguousarray(np.rot90(arr, 2))
+    if r == 270:
+        return np.ascontiguousarray(np.rot90(arr, -1))
+    return arr
+
+
 class _FaderVideoSource:
     """Decodifica vídeo em thread, adiantado, com timestamps.
 
-    A GUI pede frame_at(elapsed_ms) e recebe o quadro mais recente
-    com pts <= elapsed (repetindo o último se o decoder atrasar).
-    Nunca bloqueia a GUI; buffer limitado em tempo e contagem.
+    Decoder principal: PyAV (FFmpeg) — seek preciso, pts exatos,
+    rotação de celular pelo metadado. Reserva: OpenCV (com rotação
+    explícita). A GUI pede frame_at(elapsed_ms) e recebe o quadro
+    mais recente com pts <= elapsed+offset (repetindo o último se o
+    decoder atrasar — o alpha nunca trava). Nunca bloqueia a GUI;
+    buffer limitado em tempo e contagem. Quadros em RGBA8888 (o
+    upload GL e o raster não convertem nada na thread da GUI).
     """
 
     def __init__(self, path, start_ms=0, max_w=FADER_MAX_W, first_image=None):
@@ -6669,8 +6814,13 @@ class _FaderVideoSource:
         self.start_ms = max(0, int(start_ms or 0))
         self.max_w = int(max_w or FADER_MAX_W)
         self.display_aspect = None   # preenchido pelo studio (formato) ou nativo
+        self._aspect_locked = False  # True quando o formato manda no aspecto
         self.stretch = False
         self.failed = False
+        self.decoder_name = None     # "pyav" | "opencv" (diagnóstico)
+        self.time_offset_ms = 0      # alinha a fonte ao relógio real (saída)
+        self.underruns = 0           # vezes que faltou quadro novo
+        self._last_frame_id = None
         self._lock = threading.Lock()
         self._buf = collections.deque()
         if first_image is not None and not first_image.isNull():
@@ -6687,17 +6837,105 @@ class _FaderVideoSource:
         )
         self._thread.start()
 
-    # -- thread trabalhadora (nunca toca GUI; QImage é reentrante) --
-    def _run(self):
-        cap = None
+    # ---------- helpers (thread trabalhadora) ----------
+    def _push(self, pts_ms, img):
+        if img is None or img.isNull():
+            return
+        if not self._aspect_locked:
+            # aspecto nativo vem do quadro decodificado (o screenshot
+            # pode ter outra proporção, ex.: SAR anamórfico)
+            self.display_aspect = img.width() / max(1, img.height())
+        with self._lock:
+            self._buf.append((float(pts_ms), img))
+        self._ready.set()
+
+    def _buffer_full(self):
+        with self._lock:
+            count = len(self._buf)
+            ahead = (self._buf[-1][0] - self._consumed_ms) if self._buf else 0
+        return count >= 36 or ahead > 600
+
+    def _array_to_qimage(self, arr):
+        """numpy RGBA (HxWx4) -> QImage RGBA8888, com teto de largura."""
         try:
-            if not CV2_OK:
-                self.failed = True
-                return
-            cap = cv2.VideoCapture(self.path)
+            h, w = arr.shape[:2]
+            scale = min(1.0, self.max_w / max(1, w), self.max_w / max(1, h))
+            if scale < 1.0 and cv2 is not None:
+                arr = cv2.resize(
+                    arr,
+                    (max(1, int(w * scale)), max(1, int(h * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+                h, w = arr.shape[:2]
+            arr = np.ascontiguousarray(arr)
+            return QImage(
+                arr.data, w, h, int(arr.strides[0]), QImage.Format_RGBA8888
+            ).copy()
+        except Exception as e:
+            print("[fader frame]", e)
+            return None
+
+    # ---------- PyAV (principal) ----------
+    def _run_pyav(self):
+        container = _av.open(self.path)
+        try:
+            stream = container.streams.video[0]
+            try:
+                stream.thread_type = "AUTO"
+            except Exception:
+                pass
+            if self.start_ms > 0:
+                try:
+                    container.seek(
+                        int((self.start_ms / 1000.0) / _av.time_base),
+                        backward=True,
+                    )
+                except Exception as e:
+                    print("[fader pyav seek]", e)
+            self.decoder_name = "pyav"
+            for frame in container.decode(stream):
+                if self._stop.is_set():
+                    break
+                if frame.pts is None:
+                    continue
+                pts_ms = float(frame.pts * stream.time_base) * 1000.0 - self.start_ms
+                if pts_ms < -1.0:
+                    continue  # quadros antes do ponto pedido (seek p/ trás)
+                while self._buffer_full() and not self._stop.is_set():
+                    self._stop.wait(0.004)
+                if self._stop.is_set():
+                    break
+                arr = frame.to_ndarray(format="rgba")
+                rot = getattr(frame, "rotation", 0) or 0
+                if rot:
+                    arr = _fader_rotate_array(arr, rot)
+                self._push(max(0.0, pts_ms), self._array_to_qimage(arr))
+        finally:
+            try:
+                container.close()
+            except Exception:
+                pass
+
+    # ---------- OpenCV (reserva) ----------
+    def _run_opencv(self):
+        cap = cv2.VideoCapture(self.path)
+        try:
             if cap is None or not cap.isOpened():
-                self.failed = True
-                return
+                raise RuntimeError("VideoCapture não abriu")
+            # Rotação de celular: pede ao backend p/ aplicar o
+            # metadado; se ele não aplicar, gira manualmente.
+            meta_rot = 0.0
+            manual_rot = 0
+            try:
+                meta_rot = float(cap.get(cv2.CAP_PROP_ORIENTATION_META) or 0)
+                cap.set(cv2.CAP_PROP_ORIENTATION_AUTO, 1)
+                auto_on = float(cap.get(cv2.CAP_PROP_ORIENTATION_AUTO) or 0) >= 1.0
+            except Exception:
+                auto_on = False
+            if meta_rot and not auto_on:
+                # META é o ângulo horário do quadro guardado; p/
+                # exibir gira o contrário (conferido empiricamente).
+                manual_rot = (360 - int(round(meta_rot))) % 360
             fps = float(cap.get(cv2.CAP_PROP_FPS) or 0)
             if not (1.0 <= fps <= 240.0):
                 fps = 30.0
@@ -6706,14 +6944,11 @@ class _FaderVideoSource:
                     cap.set(cv2.CAP_PROP_POS_MSEC, float(self.start_ms))
                 except Exception:
                     pass
+            self.decoder_name = "opencv"
             idx = 0
             while not self._stop.is_set():
-                with self._lock:
-                    count = len(self._buf)
-                    ahead = (self._buf[-1][0] - self._consumed_ms) if self._buf else 0
-                if count >= 28 or ahead > 450:
-                    # buffer cheio: não queimar CPU nem memória
-                    self._stop.wait(0.005)
+                if self._buffer_full():
+                    self._stop.wait(0.004)
                     continue
                 ok, frame = cap.read()
                 if not ok or frame is None:
@@ -6722,61 +6957,77 @@ class _FaderVideoSource:
                 try:
                     pos = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0) - self.start_ms
                     # POS_MSEC pós-leitura aponta p/ o próximo frame;
-                    # aceita se estiver perto do esperado, senão usa idx/fps
+                    # aceita se estiver perto do esperado, senão idx/fps
                     if -50.0 <= pos <= pts + 1500.0:
                         pts = max(0.0, pos - 1000.0 / fps)
                 except Exception:
                     pass
-                img = self._to_qimage(frame)
-                if img is not None:
-                    if self.display_aspect is None:
-                        self.display_aspect = img.width() / max(1, img.height())
-                    with self._lock:
-                        self._buf.append((pts, img))
-                    self._ready.set()
+                arr = cv2.cvtColor(frame, cv2.COLOR_BGR2RGBA)
+                if manual_rot:
+                    arr = _fader_rotate_array(arr, manual_rot)
+                self._push(pts, self._array_to_qimage(arr))
                 idx += 1
+        finally:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+    def _run(self):
+        try:
+            if PYAV_OK and np is not None:
+                try:
+                    self._run_pyav()
+                except Exception as e:
+                    print("[fader pyav]", e)
+                    if not self._stop.is_set() and CV2_OK:
+                        print("[fader] PyAV falhou; tentando OpenCV")
+                        self._run_opencv()
+                    elif not self._buf:
+                        self.failed = True
+            elif CV2_OK:
+                self._run_opencv()
+            else:
+                self.failed = True
         except Exception as e:
             print("[fader decode]", e)
             if not self._buf:
                 self.failed = True
         finally:
             self._ready.set()
-            try:
-                if cap is not None:
-                    cap.release()
-            except Exception:
-                pass
 
-    def _to_qimage(self, frame):
-        try:
-            h, w = frame.shape[:2]
-            scale = min(1.0, self.max_w / max(1, w), self.max_w / max(1, h))
-            if scale < 1.0:
-                frame = cv2.resize(
-                    frame,
-                    (max(1, int(w * scale)), max(1, int(h * scale))),
-                    interpolation=cv2.INTER_AREA,
-                )
-                h, w = frame.shape[:2]
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            return QImage(
-                rgb.data, w, h, int(rgb.strides[0]), QImage.Format_RGB888
-            ).copy()
-        except Exception as e:
-            print("[fader frame]", e)
-            return None
-
+    # ---------- lado da GUI ----------
     def wait_ready(self, timeout_s=0.0):
         self._ready.wait(max(0.0, float(timeout_s or 0.0)))
         with self._lock:
             return (not self.failed) and len(self._buf) > 0
 
-    def frame_at(self, elapsed_ms):
-        self._consumed_ms = max(0, int(elapsed_ms or 0))
+    def buffered_ms(self):
+        """Quanto vídeo (ms) já está decodificado à frente do consumo."""
         with self._lock:
-            while len(self._buf) > 1 and self._buf[1][0] <= elapsed_ms:
+            if not self._buf:
+                return 0
+            return max(0, int(self._buf[-1][0] - self._consumed_ms))
+
+    def frame_at(self, elapsed_ms):
+        t = max(0, int(elapsed_ms or 0)) + int(self.time_offset_ms or 0)
+        self._consumed_ms = t
+        with self._lock:
+            while len(self._buf) > 1 and self._buf[1][0] <= t:
                 self._buf.popleft()
-            return self._buf[0][1] if self._buf else None
+            img = self._buf[0][1] if self._buf else None
+            # underrun: pediram quadro além do decodificado (e o
+            # decoder ainda vive) — repete o último, alpha não trava
+            if (
+                img is not None
+                and len(self._buf) == 1
+                and self._buf[0][0] < t - 40
+                and self._thread.is_alive()
+                and id(img) == self._last_frame_id
+            ):
+                self.underruns += 1
+            self._last_frame_id = id(img) if img is not None else None
+            return img
 
     def stop(self):
         self._stop.set()
@@ -7028,7 +7279,9 @@ if _FADER_GL_IMPORT_OK:
             if img is None or img.isNull() or tex is None:
                 return
             try:
-                rgba = img.convertToFormat(QImage.Format_RGBA8888)
+                # quadros do fader já nascem RGBA8888: sem conversão
+                # na thread da GUI (só converte still/screenshot legado)
+                rgba = img if img.format() == QImage.Format_RGBA8888 else img.convertToFormat(QImage.Format_RGBA8888)
                 w, h = rgba.width(), rgba.height()
                 tex.bind()
                 if self._tex_size[i] != (w, h):
@@ -7133,10 +7386,30 @@ class GpuFaderEngine(QObject):
         self._pending_release = False
         self._audio_begun = False
         self._committed = False
+        self._release_clock = QElapsedTimer()
+        self._last_tick_ms = 0
+        self._last_sync_ms = -1000
+        self._last_raise_ms = -1000
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.setInterval(8)
         self._timer.timeout.connect(self._tick)
+
+    def _tick_interval_ms(self):
+        """Intervalo do tick casado com a taxa da tela do Studio.
+
+        Alpha é sempre calculado pelo relógio (nunca por passos),
+        então o tick só decide quando redesenhar: 1x por vsync
+        evita judder de desenhar 2x num refresh e 0 no seguinte.
+        """
+        try:
+            screen = self.studio.screen() if hasattr(self.studio, "screen") else None
+            rate = float(screen.refreshRate()) if screen is not None else 0.0
+            if 24.0 <= rate <= 240.0:
+                return max(4, min(17, int(round(1000.0 / rate))))
+        except Exception:
+            pass
+        return 8
 
     # ---------- propriedades ----------
     @property
@@ -7148,7 +7421,9 @@ class GpuFaderEngine(QObject):
         return self._manual
 
     def elapsed_ms(self):
-        return int(self._clock.elapsed()) if self.state in ("running", "holding") else 0
+        if self.state in ("running", "holding", "releasing"):
+            return int(self._clock.elapsed())
+        return 0
 
     # ---------- preparação ----------
     def _make_source(self, path, incoming):
@@ -7160,7 +7435,7 @@ class GpuFaderEngine(QObject):
             img, aspect, stretch = got
             return _FaderStillSource(img, aspect, stretch)
         if kind == "video":
-            if not CV2_OK:
+            if not (PYAV_OK or CV2_OK):
                 return None
             start_ms = 0
             first = None
@@ -7173,11 +7448,19 @@ class GpuFaderEngine(QObject):
                     first = self.studio._fader_screenshot_out()
             except Exception as e:
                 print("[fader] screenshot/posição:", e)
-            src = _FaderVideoSource(path, start_ms=start_ms, first_image=first)
+            max_w = FADER_MAX_W
+            try:
+                max_w = int(self.studio._fader_max_decode_w() or FADER_MAX_W)
+            except Exception:
+                pass
+            src = _FaderVideoSource(
+                path, start_ms=start_ms, max_w=max_w, first_image=first
+            )
             try:
                 aspect, stretch = self.studio._fader_video_aspect(path)
                 if aspect:
                     src.display_aspect = aspect
+                    src._aspect_locked = True
                 src.stretch = bool(stretch)
             except Exception:
                 pass
@@ -7238,6 +7521,9 @@ class GpuFaderEngine(QObject):
 
     def set_manual_p(self, p):
         self._manual_target_p = max(0.0, min(1.0, float(p)))
+        # resposta imediata: não espera o próximo tick p/ redesenhar
+        if self.state == "running" and self._manual:
+            self._manual_step(force=True)
 
     def grab_manual(self):
         """Operador pegou o fader durante TAKE automático: mão manda."""
@@ -7308,8 +7594,17 @@ class GpuFaderEngine(QObject):
             return _FaderGlOverlay()
         return _FaderRasterOverlay()
 
-    def _sync_overlays(self):
-        """Cria/move/remove overlays conforme superfícies atuais."""
+    def _sync_overlays(self, force=False):
+        """Cria/move/remove overlays conforme superfícies atuais.
+
+        Com throttle: geometria/raise de janela top-level a cada tick
+        (125x/s) fazia o compositor engasgar. Sincroniza no máximo a
+        cada 100 ms (raise a cada 500 ms); criar/mostrar é imediato.
+        """
+        now = self._now_ms() if self._clock.isValid() else 0
+        if not force and self._overlays and now - self._last_sync_ms < 100:
+            return bool(self._overlays)
+        self._last_sync_ms = now
         try:
             rects = self.studio._fader_surface_rects() or []
         except Exception as e:
@@ -7328,6 +7623,7 @@ class GpuFaderEngine(QObject):
                     ov.deleteLater()
                 except Exception:
                     pass
+        do_raise = force or now - self._last_raise_ms >= 500
         for key, rect in wanted.items():
             ov = self._overlays.get(key)
             if ov is None:
@@ -7335,15 +7631,20 @@ class GpuFaderEngine(QObject):
                 self._overlays[key] = ov
                 ov.setGeometry(rect)
                 ov.show()
+                do_raise = True
             else:
                 if ov.geometry() != rect:
                     ov.setGeometry(rect)
                 if not ov.isVisible():
                     ov.show()
-            try:
-                ov.raise_()
-            except Exception:
-                pass
+                    do_raise = True
+            if do_raise:
+                try:
+                    ov.raise_()
+                except Exception:
+                    pass
+        if do_raise:
+            self._last_raise_ms = now
         return bool(self._overlays)
 
     def _swap_failed_gl_overlays(self):
@@ -7395,15 +7696,31 @@ class GpuFaderEngine(QObject):
             pass
 
     def _begin_running(self):
+        # Alinha a fonte que sai ao PGM real: ela foi capturada no
+        # prepare (screenshot/posição) e o PGM continuou tocando
+        # durante a pré-decodificação. Sem o offset, o overlay
+        # mostrava o vídeo atrasado = pulo de movimento no início.
+        try:
+            if self._src_out is not None:
+                self._src_out.time_offset_ms = int(self._prepare_clock.elapsed())
+        except Exception:
+            pass
         self.state = "running"
         self._clock.start()
+        self._last_tick_ms = 0
+        self._last_sync_ms = -1000
+        self._last_raise_ms = -1000
+        try:
+            self._timer.setInterval(self._tick_interval_ms())
+        except Exception:
+            pass
         try:
             self.studio._fader_audio_begin(self.target_path)
             self._audio_begun = True
         except Exception as e:
             print("[fader] audio begin:", e)
             self._audio_begun = False
-        self._sync_overlays()
+        self._sync_overlays(force=True)
         self._apply_visual()
         if self._pending_release:
             self._pending_release = False
@@ -7441,7 +7758,23 @@ class GpuFaderEngine(QObject):
                     self.studio._fader_audio_commit()
             except Exception as e:
                 print("[fader audio commit]", e)
+        # diagnóstico: faltou quadro no meio? (ajuda a investigar
+        # engasgo relatado pelo operador, sem custo no caminho normal)
+        try:
+            under = sum(
+                int(getattr(src, "underruns", 0) or 0)
+                for src in (self._src_out, self._src_in)
+                if src is not None
+            )
+            if under:
+                print(f"[fader] underruns de decodificação: {under}")
+        except Exception:
+            pass
         for ov in list(self._overlays.values()):
+            try:
+                ov.setWindowOpacity(1.0)
+            except Exception:
+                pass
             try:
                 ov.hide()
                 ov.close()
@@ -7457,12 +7790,50 @@ class GpuFaderEngine(QObject):
         self._p = 0.0
         self.finished.emit(bool(completed))
 
+    def _manual_step(self, force=False):
+        """Acompanha a mão com suavização por tempo (não por tick).
+
+        Constante de tempo ~12 ms: tira o tremor do mouse sem virar
+        atraso perceptível, independente da taxa do tick/tela.
+        """
+        now = self._now_ms()
+        dt = max(1, now - self._last_tick_ms) if not force else 8
+        delta = self._manual_target_p - self._p
+        if abs(delta) < 0.0015:
+            self._p = self._manual_target_p
+        else:
+            import math as _math
+
+            k = 1.0 - _math.exp(-dt / 12.0)
+            self._p += delta * k
+        if self._p >= 0.999 and self._manual_target_p >= 0.999:
+            self._p = 1.0
+            self._manual = False
+            self._apply_visual()
+            self._begin_commit()
+            return True
+        self._apply_visual()
+        return False
+
+    def _sources_prebuffered(self):
+        """True quando dá p/ mostrar o overlay sem faltar quadro.
+
+        Still conta como pronto; vídeo precisa de um mínimo
+        decodificado à frente (ou o teto de espera estoura).
+        """
+        waited = self._prepare_clock.elapsed()
+        for src in (self._src_out, self._src_in):
+            if src is None or not src.wait_ready(0):
+                return False
+            buffered = src.buffered_ms() if hasattr(src, "buffered_ms") else 9999
+            if buffered < FADER_PREBUFFER_MS and waited < FADER_PREBUFFER_MAX_WAIT_MS:
+                return False
+        return True
+
     def _tick(self):
         try:
             if self.state == "preparing":
-                ready_out = self._src_out.wait_ready(0) if self._src_out else False
-                ready_in = self._src_in.wait_ready(0) if self._src_in else False
-                if ready_out and ready_in:
+                if self._sources_prebuffered():
                     self._begin_running()
                 elif self._prepare_clock.elapsed() > FADER_PREPARE_TIMEOUT_MS:
                     print("[fader] prepare timeout; fallback p/ caminho antigo")
@@ -7472,23 +7843,46 @@ class GpuFaderEngine(QObject):
                     self.failed.emit()
                 return
             if self.state == "holding":
+                # Overlay CONTINUA tocando o vídeo que entra (alpha=1)
+                # enquanto o MPV carrega/seek por baixo: sem congelar
+                # no fim da transição nem pular ao revelar o MPV.
                 self._sync_overlays()
                 self._swap_failed_gl_overlays()
+                self._apply_visual()
                 done = False
                 try:
                     done = bool(self.studio._fader_hold_done())
                 except Exception:
                     done = False
-                if done or self._hold_clock.elapsed() > FADER_HOLD_TIMEOUT_MS:
+                if done:
                     self._teardown(completed=True)
+                elif self._hold_clock.elapsed() > FADER_HOLD_TIMEOUT_MS:
+                    # MPV não confirmou o quadro: sai com micro-fade
+                    # em vez de remoção seca (mascara flash/pulo).
+                    self.state = "releasing"
+                    self._release_clock.start()
+                return
+            if self.state == "releasing":
+                self._apply_visual()
+                k = self._release_clock.elapsed() / float(FADER_RELEASE_FADE_MS)
+                if k >= 1.0:
+                    self._teardown(completed=True)
+                    return
+                opacity = max(0.0, 1.0 - k)
+                for ov in self._overlays.values():
+                    try:
+                        ov.setWindowOpacity(opacity)
+                    except Exception:
+                        pass
                 return
             if self.state != "running":
                 return
             self._sync_overlays()
             self._swap_failed_gl_overlays()
+            now = self._now_ms()
             if self._anim is not None:
                 p0, p1, dur, t0 = self._anim
-                k = (self._now_ms() - t0) / max(1.0, dur)
+                k = (now - t0) / max(1.0, dur)
                 if k >= 1.0:
                     self._p = p1
                     self._anim = None
@@ -7498,27 +7892,17 @@ class GpuFaderEngine(QObject):
                     else:
                         self.cancel()
                     return
-                self._p = p0 + (p1 - p0) * fader_smootherstep(k)
+                self._p = p0 + (p1 - p0) * fader_ease(k)
+                self._apply_visual()
             elif self._manual:
-                # suavização leve: acompanha a mão sem tremor nem atraso
-                delta = self._manual_target_p - self._p
-                if abs(delta) < 0.002:
-                    self._p = self._manual_target_p
-                else:
-                    self._p += delta * 0.55
-                if self._p >= 0.999 and self._manual_target_p >= 0.999:
-                    self._p = 1.0
-                    self._manual = False
-                    self._apply_visual()
-                    self._begin_commit()
-                    return
+                self._manual_step()
             else:
-                self._p = min(1.0, self._now_ms() / max(1.0, self._duration_ms))
+                self._p = min(1.0, now / max(1.0, self._duration_ms))
+                self._apply_visual()
                 if self._p >= 1.0:
-                    self._apply_visual()
                     self._begin_commit()
                     return
-            self._apply_visual()
+            self._last_tick_ms = now
         except Exception as e:
             print("[fader] tick:", e)
             # nunca deixar overlay/áudio presos por erro do motor
@@ -7710,6 +8094,137 @@ class StudioWindow(QMainWindow):
             QTimer.singleShot(400, _vu_hello)
         except Exception:
             pass
+        # Configurações do operador: restaura e passa a salvar
+        try:
+            self._restore_operator_settings()
+            self._watch_operator_settings()
+        except Exception as e:
+            print("[config operador]", e)
+
+    # ---------- configurações do operador (config.json) ----------
+    # Mesmo mecanismo já existente (load/save_vmilk_config em
+    # Documentos/A_Media_Presenter/config.json), chave "operador".
+    _OPERATOR_WIDGETS = (
+        # (chave, atributo, tipo) tipo: combo_texto|combo_data|int|bool
+        ("transicao_modo", "transition_combo", "combo_texto"),
+        ("fade_ms", "ppt_speed", "int"),
+        ("duracao_ms", "duration_spin", "int"),
+        ("fade_ppt", "ppt_fade_cb", "bool"),
+        ("ftb_ms", "ftb_ms_spin", "int"),
+        ("volume_pgm", "pgm_vol", "int"),
+        ("volume_pvw", "pvw_vol", "int"),
+        ("aspecto_telao", "aspect_combo", "combo_data"),
+        ("auto_proximo", "auto_next_cb", "bool"),
+        ("loop", "loop_cb", "bool"),
+        ("fade_musica", "cb_music_crossfade", "bool"),
+    )
+
+    def _operator_settings_dict(self):
+        data = {}
+        for key, attr, kind in self._OPERATOR_WIDGETS:
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            try:
+                if kind == "combo_texto":
+                    data[key] = w.currentText()
+                elif kind == "combo_data":
+                    data[key] = w.currentData()
+                elif kind == "bool":
+                    data[key] = bool(w.isChecked())
+                else:
+                    data[key] = int(w.value())
+            except Exception as e:
+                print(f"[config operador ler {key}]", e)
+        return data
+
+    def _save_operator_settings(self):
+        try:
+            save_vmilk_config({"operador": self._operator_settings_dict()})
+        except Exception as e:
+            print("[config operador salvar]", e)
+
+    def _schedule_operator_save(self, *_args):
+        timer = getattr(self, "_operator_save_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(600)
+            timer.timeout.connect(self._save_operator_settings)
+            self._operator_save_timer = timer
+        timer.start()  # debounce: arrastar slider não grava 100x
+
+    def _watch_operator_settings(self):
+        for _key, attr, kind in self._OPERATOR_WIDGETS:
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            try:
+                if kind in ("combo_texto", "combo_data"):
+                    w.currentIndexChanged.connect(self._schedule_operator_save)
+                elif kind == "bool":
+                    w.toggled.connect(self._schedule_operator_save)
+                else:
+                    w.valueChanged.connect(self._schedule_operator_save)
+            except Exception as e:
+                print(f"[config operador watch {attr}]", e)
+
+    def _restore_operator_settings(self):
+        """Restaura sem disparar transições/efeitos colaterais."""
+        try:
+            cfg = (load_vmilk_config() or {}).get("operador") or {}
+        except Exception as e:
+            print("[config operador carregar]", e)
+            return
+        if not isinstance(cfg, dict) or not cfg:
+            return
+        for key, attr, kind in self._OPERATOR_WIDGETS:
+            if key not in cfg:
+                continue
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            try:
+                w.blockSignals(True)
+                if kind == "combo_texto":
+                    idx = w.findText(str(cfg[key]))
+                    if idx >= 0:
+                        w.setCurrentIndex(idx)
+                elif kind == "combo_data":
+                    for i in range(w.count()):
+                        if w.itemData(i) == cfg[key]:
+                            w.setCurrentIndex(i)
+                            break
+                elif kind == "bool":
+                    w.setChecked(bool(cfg[key]))
+                else:
+                    w.setValue(int(cfg[key]))  # range do widget limita
+            except Exception as e:
+                print(f"[config operador restaurar {key}]", e)
+            finally:
+                try:
+                    w.blockSignals(False)
+                except Exception:
+                    pass
+        # efeitos que os sinais fariam, aplicados uma vez e sem ruído:
+        try:
+            self.ppt_speed_lbl.setText(f"{int(self.ppt_speed.value())} ms")
+        except Exception:
+            pass
+        try:
+            self.auto_next = bool(self.auto_next_cb.isChecked())
+            self.loop_current = bool(self.loop_cb.isChecked())
+        except Exception:
+            pass
+        try:
+            if getattr(self, "pgm", None) is not None:
+                self.pgm.set_volume(int(self.pgm_vol.value()))
+        except Exception as e:
+            print("[config operador volume pgm]", e)
+        try:
+            self._apply_pvw_monitor_audio()
+        except Exception as e:
+            print("[config operador volume pvw]", e)
 
     def build_ui(self):
         root = QWidget()
@@ -7845,7 +8360,7 @@ class StudioWindow(QMainWindow):
                         low = f.name.lower()
                         if ("logo" in low or "media" in low or "slid" in low or "slide" in low
                                 or f.name.upper().startswith("LOGO")):
-                            _logo_candidates.insert(0, f)
+                            _logo_candidates.append(f)  # varredura é último recurso
             except Exception:
                 pass
             try:
@@ -7855,7 +8370,7 @@ class StudioWindow(QMainWindow):
                             low = f.name.lower()
                             if ("logo" in low or "media" in low or "slid" in low or "slide" in low
                                     or f.name.upper().startswith("LOGO")):
-                                _logo_candidates.insert(0, f)
+                                _logo_candidates.append(f)  # varredura é último recurso
             except Exception:
                 pass
             _pm = QPixmap()
@@ -9976,7 +10491,6 @@ class StudioWindow(QMainWindow):
         self.cb_show_rel.toggled.connect(self._sync_crono_flags)
         if getattr(self, "cb_crono_transparent", None) is not None:
             self.cb_crono_transparent.toggled.connect(self._on_crono_transparent)
-        self.btn_crono_monitor.clicked.connect(self.projetar_crono_monitores)
         self.btn_crono_fechar.toggled.connect(self.toggle_crono_blackout)
         self.combo_crono_modo.currentIndexChanged.connect(self._on_crono_modo_changed)
         self.btn_crono_cor.clicked.connect(self.ciclo_cor_crono)
@@ -10119,7 +10633,27 @@ class StudioWindow(QMainWindow):
 
     def _shortcuts(self):
         """Atalhos em ApplicationShortcut: funcionam mesmo com foco no embed MPV."""
+        def _guarded(seq, slot):
+            """Tecla sem modificador não rouba digitação em campo de texto/modal."""
+            if "+" in seq or seq == "F11":
+                return slot
+            def run():
+                try:
+                    if QApplication.activeModalWidget() is not None:
+                        return
+                    w = QApplication.focusWidget()
+                    if isinstance(w, (QLineEdit, QTextEdit, QSpinBox)):
+                        return
+                    # spinbox embute um lineEdit interno
+                    if w is not None and isinstance(w.parentWidget(), QSpinBox):
+                        return
+                except Exception:
+                    pass
+                slot()
+            return run
+
         def _sc(seq, slot):
+            slot = _guarded(seq, slot)
             s = QShortcut(QKeySequence(seq), self)
             try:
                 s.setContext(Qt.ApplicationShortcut)
@@ -10553,6 +11087,8 @@ class StudioWindow(QMainWindow):
             for i, s in enumerate(motor.slots):
                 s["num"] = i + 1
             self.inputs_status.setText("%d input(s) · ordem atualizada" % motor.count())
+            # tiles guardam num/path próprios: reconstruir p/ não aplicar formato no input errado
+            self._inputs_rebuild_tiles()
         except Exception as e:
             print("[inputs reorder]", e)
 
@@ -10681,8 +11217,8 @@ class StudioWindow(QMainWindow):
             try:
                 if self._telao_is_open():
                     self._inputs_schedule_format("output", aspect)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._inputs_bridge_to_pgm]", e)
             self.inputs_status.setText(f"PGM ← Input {num} · {aspect}")
 
     def _set_media_format(self, path, mode):
@@ -10739,8 +11275,8 @@ class StudioWindow(QMainWindow):
             # chave do arquivo base (páginas futuras herdam)
             try:
                 self._media_formats[base] = m
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._set_media_format]", e)
 
         for p in targets:
             self._media_formats[p] = m
@@ -10750,8 +11286,8 @@ class StudioWindow(QMainWindow):
                     for s in motor.slots:
                         if str(s.get("path") or "") == p:
                             s["aspect"] = m
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._set_media_format]", e)
             try:
                 for i in range(self.playlist.count()):
                     it = self.playlist.item(i)
@@ -10763,8 +11299,8 @@ class StudioWindow(QMainWindow):
                     w = self.playlist.itemWidget(it)
                     if w is not None and hasattr(w, "set_aspect"):
                         w.set_aspect(m)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._set_media_format]", e)
 
         # se a mídia/página atual (ou irmã) está no ar, reaplica
         try:
@@ -10775,8 +11311,8 @@ class StudioWindow(QMainWindow):
                 self._inputs_schedule_format("pgm", m)
                 if self._telao_is_open():
                     self._inputs_schedule_format("output", m)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow._set_media_format]", e)
 
     def _media_format_of(self, path):
         """Formato da mídia/página (path ou path#n).
@@ -10846,8 +11382,8 @@ class StudioWindow(QMainWindow):
         for ms in (90, 280, 480):
             try:
                 QTimer.singleShot(ms, lambda r=role, m=mode: self._inputs_apply_media_format(r, m))
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow._inputs_schedule_format", e)
 
     def _inputs_apply_media_format(self, role, mode):
         """Source/Fit/Preencher/Widescreen/Normal/Anamorphic num deck.
@@ -10900,14 +11436,14 @@ class StudioWindow(QMainWindow):
                         box.set_still_mode(still_mode)
                         try:
                             box._layout_child(defer_video=False)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            print("[StudioWindow._inputs_apply_media_format]", e)
                 else:
                     box.set_still_mode(still_mode)
                     try:
                         box._layout_child(defer_video=False)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print("[StudioWindow._inputs_apply_media_format]", e)
         except Exception as e:
             print(f"[inputs format still {role}]", e)
         try:
@@ -10918,8 +11454,8 @@ class StudioWindow(QMainWindow):
                 if box is not None:
                     g = box.geometry()
                     w, h = max(2, int(g.width())), max(2, int(g.height()))
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._inputs_apply_media_format]", e)
             if (w < 2 or h < 2) and role == "output":
                 try:
                     g = self.output_window.geometry()
@@ -11301,16 +11837,24 @@ class StudioWindow(QMainWindow):
         if not path:
             return
         t = self.pgm.time() if self.pgm_path else self.pvw.time()
-        self._get_marks(path)["in"] = t
+        marks = self._get_marks(path)
+        if marks.get("out") is not None and t >= marks["out"]:
+            marks["out"] = None  # in >= out pularia o vídeo na hora
+        marks["in"] = t
         self._update_marks_labels(path)
+        self.mark_dirty()
 
     def set_out_point(self):
         path = self.pgm_path or self.pvw_path
         if not path:
             return
         t = self.pgm.time() if self.pgm_path else self.pvw.time()
-        self._get_marks(path)["out"] = t
+        marks = self._get_marks(path)
+        if marks.get("in") is not None and t <= marks["in"]:
+            marks["in"] = None
+        marks["out"] = t
         self._update_marks_labels(path)
+        self.mark_dirty()
 
     def clear_marks(self):
         path = self.pgm_path or self.pvw_path
@@ -11318,6 +11862,7 @@ class StudioWindow(QMainWindow):
             return
         self.media_marks[path] = {"in": None, "out": None}
         self._update_marks_labels(path)
+        self.mark_dirty()
 
     def _update_marks_labels(self, path):
         if self.in_label is None:
@@ -11337,6 +11882,28 @@ class StudioWindow(QMainWindow):
             self.output.set_time(marks["in"])
 
     def _populate_monitors(self):
+        # preserva escolhas do operador entre refreshes (plugar cabo etc.)
+        _prev_telao = self.monitor_combo.currentData() if self.monitor_combo.count() else None
+        _prev_cam = None
+        _cc = getattr(self, "combo_cam_monitor", None)
+        if _cc is not None and _cc.count():
+            _prev_cam = _cc.currentData()
+        _prev_crono = None
+        _co = getattr(self, "combo_saida_crono", None)
+        if _co is not None and _co.count():
+            _prev_crono = _co.currentData()
+        _prev_cam_list = None
+        _lc = getattr(self, "lista_cam_monitores", None)
+        if _lc is not None and _lc.count():
+            _prev_cam_list = {_lc.item(r).data(Qt.UserRole)
+                              for r in range(_lc.count())
+                              if _lc.item(r).checkState() == Qt.Checked}
+        _prev_crono_list = None
+        _lo = getattr(self, "lista_saida_crono", None)
+        if _lo is not None and _lo.count():
+            _prev_crono_list = {_lo.item(r).data(Qt.UserRole)
+                                for r in range(_lo.count())
+                                if _lo.item(r).checkState() == Qt.Checked}
         self.monitor_combo.clear()
         screens = QGuiApplication.screens()
         primary = QGuiApplication.primaryScreen()
@@ -11349,14 +11916,22 @@ class StudioWindow(QMainWindow):
             if s != primary and preferred == 0 and len(screens) > 1:
                 preferred = i
         # índice 0 = Todos; monitores começam em 1
-        if len(screens) > 1:
-            self.monitor_combo.setCurrentIndex(1 + preferred)
-        else:
-            self.monitor_combo.setCurrentIndex(1 if self.monitor_combo.count() > 1 else 0)
+        _restored = False
+        if _prev_telao is not None:
+            for i in range(self.monitor_combo.count()):
+                if self.monitor_combo.itemData(i) == _prev_telao:
+                    self.monitor_combo.setCurrentIndex(i)
+                    _restored = True
+                    break
+        if not _restored:
+            if len(screens) > 1:
+                self.monitor_combo.setCurrentIndex(1 + preferred)
+            else:
+                self.monitor_combo.setCurrentIndex(1 if self.monitor_combo.count() > 1 else 0)
         try:
             self.fill_audio_devices()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow._populate_monitors]", e)
         # monitores câmera
         ccombo = getattr(self, "combo_cam_monitor", None)
         if ccombo is not None:
@@ -11366,7 +11941,9 @@ class StudioWindow(QMainWindow):
                 name = s.name() or f"Monitor {i+1}"
                 primary = " [moderador]" if s == QGuiApplication.primaryScreen() else ""
                 ccombo.addItem(f"{i+1}: {name}{primary}", i)
-            if len(screens) > 1:
+            if _prev_cam is not None and 0 <= int(_prev_cam) < ccombo.count():
+                ccombo.setCurrentIndex(int(_prev_cam))
+            elif len(screens) > 1:
                 ccombo.setCurrentIndex(1)
         lista_c = getattr(self, "lista_cam_monitores", None)
         if lista_c is not None:
@@ -11379,8 +11956,11 @@ class StudioWindow(QMainWindow):
                 it = QListWidgetItem(f"{i+1}: {name}{tag}")
                 it.setData(Qt.UserRole, i)
                 it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-                # não marca o moderador por padrão
-                it.setCheckState(Qt.Unchecked if s == primary else Qt.Checked)
+                if _prev_cam_list is not None:
+                    it.setCheckState(Qt.Checked if i in _prev_cam_list else Qt.Unchecked)
+                else:
+                    # não marca o moderador por padrão
+                    it.setCheckState(Qt.Unchecked if s == primary else Qt.Checked)
                 lista_c.addItem(it)
         # Módulo 3 — monitores do cronômetro (independente do TELÃO)
         combo = getattr(self, "combo_saida_crono", None)
@@ -11391,7 +11971,9 @@ class StudioWindow(QMainWindow):
                 name = s.name() or f"Monitor {i+1}"
                 primary = " [principal]" if s == QGuiApplication.primaryScreen() else ""
                 combo.addItem(f"{i+1}: {name}{primary}", i)
-            if len(screens) > 1:
+            if _prev_crono is not None and 0 <= int(_prev_crono) < combo.count():
+                combo.setCurrentIndex(int(_prev_crono))
+            elif len(screens) > 1:
                 combo.setCurrentIndex(1)
         if lista is not None:
             lista.clear()
@@ -11401,8 +11983,10 @@ class StudioWindow(QMainWindow):
                 it = QListWidgetItem(f"{i+1}: {name}{primary}")
                 it.setData(Qt.UserRole, i)
                 it.setFlags(it.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-                # marca secundários por padrão no conjunto
-                if s != QGuiApplication.primaryScreen():
+                if _prev_crono_list is not None:
+                    it.setCheckState(Qt.Checked if i in _prev_crono_list else Qt.Unchecked)
+                elif s != QGuiApplication.primaryScreen():
+                    # marca secundários por padrão no conjunto
                     it.setCheckState(Qt.Checked)
                 else:
                     it.setCheckState(Qt.Unchecked)
@@ -11422,6 +12006,201 @@ class StudioWindow(QMainWindow):
         self.output_button.setObjectName("telaoBtnOn")
         self.output_button.setStyle(self.output_button.style())
         QTimer.singleShot(120, self.apply_telao_aspect)
+
+    # ------------------------------------------------------------
+    # Áudio PGM (combo) + TELÃO em todos os monitores + overlay Cam
+    # (métodos chamados pela UI; implementados na v2.1.0)
+    # ------------------------------------------------------------
+    def fill_audio_devices(self):
+        """Popula o combo de saída de áudio do PGM (preserva a escolha)."""
+        combo = getattr(self, "audio_device_combo", None)
+        if combo is None:
+            return
+        prev = combo.currentData() if combo.count() else None
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem("Automático (padrão do sistema)", "auto")
+            if QT_MM_OK and QMediaDevices is not None:
+                for dev in QMediaDevices.audioOutputs():
+                    try:
+                        raw = dev.id()
+                        dev_id = bytes(raw).decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
+                    except Exception:
+                        dev_id = ""
+                    # MPV/WASAPI: "wasapi/{endpoint-id}"; sem id utilizável, fica no auto
+                    data = ("wasapi/" + dev_id) if dev_id.startswith("{") else "auto"
+                    combo.addItem(dev.description() or "Saída de áudio", data)
+            if prev is not None:
+                for i in range(combo.count()):
+                    if combo.itemData(i) == prev:
+                        combo.setCurrentIndex(i)
+                        break
+        finally:
+            combo.blockSignals(False)
+
+    def _on_audio_device_changed(self, *_args):
+        try:
+            data = self.audio_device_combo.currentData() or "auto"
+        except Exception:
+            data = "auto"
+        try:
+            if getattr(self, "pgm", None) is not None:
+                self.pgm.set_audio_device(data)
+            print("[audio pgm] dispositivo:", self.audio_device_combo.currentText())
+        except Exception as e:
+            print("[audio pgm]", e)
+
+    def _open_telao_all_monitors(self):
+        """TELÃO em todos os monitores exceto o do moderador (principal + extras)."""
+        screens = QGuiApplication.screens()
+        if not screens:
+            return
+        primary = QGuiApplication.primaryScreen()
+        targets = [i for i, sc in enumerate(screens) if sc is not primary]
+        if not targets:
+            targets = [0]
+        self.output_window.move_to_screen(int(targets[0]), fullscreen=True)
+        extras = getattr(self, "_telao_extras", None)
+        if extras is None:
+            extras = self._telao_extras = {}
+        for idx in targets[1:]:
+            pack = extras.get(idx)
+            if pack is None:
+                win = OutputWindow()
+                deck = MPVDeck(win.surface, f"TELÃO {idx + 1}", muted=True,
+                               no_audio=True, low_latency=True)
+                extras[idx] = (win, deck)
+            else:
+                win, deck = pack
+            win.move_to_screen(int(idx), fullscreen=True)
+        # fecha extras que não são mais alvo
+        for idx in list(extras.keys()):
+            if idx not in targets[1:]:
+                win, deck = extras[idx]
+                try:
+                    if deck is not None:
+                        deck.stop()
+                except Exception as e:
+                    print("[telao extra stop]", e)
+                try:
+                    win.hide()
+                except Exception as e:
+                    print("[telao extra hide]", e)
+        try:
+            self.output_state.setText("TELÃO: todos os monitores")
+        except Exception:
+            pass
+        path = getattr(self, "pgm_path", None)
+        if path:
+            self._mirror_pgm_to_all_telao_extras(path)
+
+    def _close_extra_telao_windows(self):
+        for idx, pack in list((getattr(self, "_telao_extras", None) or {}).items()):
+            try:
+                win, deck = pack
+            except Exception:
+                continue
+            try:
+                if deck is not None:
+                    deck.stop()
+            except Exception as e:
+                print("[telao extra stop]", e)
+            try:
+                if win.isFullScreen():
+                    win.showNormal()
+                win.hide()
+            except Exception as e:
+                print("[telao extra hide]", e)
+
+    def _mirror_pgm_to_all_telao_extras(self, path=None):
+        """Espelha o conteúdo do PGM nos telões extras (vídeo ou still)."""
+        extras = getattr(self, "_telao_extras", None) or {}
+        if not extras:
+            return
+        path = path or getattr(self, "pgm_path", None)
+        if not path:
+            return
+        kind = media_kind(path)
+        for idx, pack in list(extras.items()):
+            try:
+                win, deck = pack
+                if not win.isVisible():
+                    continue
+                if kind == "video":
+                    win.aspect.show_video()
+                    t = 0
+                    try:
+                        t = max(0, int(self.pgm.time() or 0))
+                    except Exception:
+                        t = 0
+                    if deck is not None and deck.load(path, autoplay=False, start_ms=t):
+                        try:
+                            deck.set_rate(float(getattr(self, "current_rate", 1.0) or 1.0))
+                        except Exception as e:
+                            print("[telao extra rate]", e)
+                        if self.pgm.is_playing():
+                            deck.play()
+                elif kind in ("image", "pdf", "slide"):
+                    pix = self._still_pixmap_for(path)
+                    if not pix.isNull():
+                        if deck is not None:
+                            deck.stop()
+                        win.aspect.show_still(pix)
+            except Exception as e:
+                print(f"[telao extra {idx}]", e)
+
+    def _ensure_telao_open_for_overlay(self):
+        """Garante o TELÃO aberto p/ overlay de câmera. True se está visível."""
+        try:
+            if self.output_window.isVisible():
+                self._telao_user_open = True
+                return True
+        except Exception as e:
+            print("[telao overlay]", e)
+        try:
+            data = self.monitor_combo.currentData()
+        except Exception:
+            data = None
+        try:
+            if data == "todos":
+                self._open_telao_all_monitors()
+            else:
+                idx = self._safe_telao_monitor_index(data)
+                self.output_window.move_to_screen(int(idx), fullscreen=True)
+            self._telao_user_open = True
+            try:
+                self.output_button.setObjectName("telaoBtnOn")
+                self._fullscreen_btn_alive()
+            except Exception as e:
+                print("[telao overlay btn]", e)
+            path = getattr(self, "pgm_path", None)
+            if path:
+                QTimer.singleShot(80, lambda p=path: self._push_pgm_to_telao_clean(p))
+            return bool(self.output_window.isVisible())
+        except Exception as e:
+            print("[telao overlay open]", e)
+            return False
+
+    def _hide_cam_telao_overlay(self):
+        ov = getattr(self, "telao_cam_overlay", None)
+        if ov is not None:
+            try:
+                ov.hide()
+            except Exception as e:
+                print("[cam overlay hide]", e)
+
+    def _restore_cam_overlay_on_telao(self):
+        """Reabrindo o TELÃO: overlay de câmera volta se estava ligado."""
+        if getattr(self, "_cam_to_telao", False) or getattr(self, "_cam2_to_telao", False):
+            if getattr(self, "telao_cam_overlay", None) is None:
+                self.telao_cam_overlay = CamTelaoOverlay(self)
+            frame = getattr(self, "_cam_last_frame", None) or getattr(self, "_cam2_last_frame", None)
+            if frame is not None:
+                self.telao_cam_overlay.set_frame(frame)
+            self.telao_cam_overlay.sync_to_telao()
+            self.telao_cam_overlay.show()
+            self.telao_cam_overlay.raise_()
 
     def _preferred_telao_monitor_index(self):
         """Monitor do TELÃO: combo (se válido) → nunca o do moderador se houver outro."""
@@ -11523,8 +12302,8 @@ class StudioWindow(QMainWindow):
         mode = "fit"
         try:
             mode = str(self.aspect_combo.currentData() or "fit").lower().strip()
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioWindow._on_aspect_combo_changed", e)
         if mode not in ("fit", "stretch"):
             mode = "fit"
 
@@ -11549,8 +12328,8 @@ class StudioWindow(QMainWindow):
             try:
                 g = self.output_window.geometry()
                 mw, mh = int(g.width()), int(g.height())
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow._on_aspect_combo_changed", e)
             if mw < 64 or mh < 64:
                 try:
                     screens = QGuiApplication.screens()
@@ -11568,8 +12347,8 @@ class StudioWindow(QMainWindow):
                 self.output_window.aspect.set_still_mode(mode)
                 if getattr(self.output_window.aspect, "_mode", "") == "still":
                     self.output_window.aspect._layout_child(defer_video=False)
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow._on_aspect_combo_changed", e)
         except Exception as e:
             print("[aspect combo:output]", e)
 
@@ -11584,14 +12363,14 @@ class StudioWindow(QMainWindow):
             try:
                 pg = self.pgm_aspect.geometry()
                 self.pgm.set_aspect(mode, max(2, int(pg.width())), max(2, int(pg.height())))
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow._on_aspect_combo_changed", e)
             try:
                 if getattr(self.pgm_aspect, "_mode", "") == "still":
                     self.pgm_aspect.set_still_mode(mode)
                     self.pgm_aspect._layout_child(defer_video=False)
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow._on_aspect_combo_changed", e)
             try:
                 g = self.output_window.geometry()
                 ow, oh = max(64, int(g.width())), max(64, int(g.height()))
@@ -11599,19 +12378,19 @@ class StudioWindow(QMainWindow):
             except Exception:
                 try:
                     self.output.set_aspect(mode, 1920, 1080)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow._on_aspect_combo_changed", e)
             try:
                 if self._telao_is_open() or self.output_window.isVisible():
                     self._apply_telao_format()
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow._on_aspect_combo_changed", e)
         try:
             QTimer.singleShot(50, _reinforce_both)
             QTimer.singleShot(180, _reinforce_both)
             QTimer.singleShot(400, _reinforce_both)
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioWindow._on_aspect_combo_changed", e)
 
     def _apply_telao_format(self):
         """ISOLADO — apenas Fit / Stretch no TELÃO (vídeo + imagem).
@@ -11628,8 +12407,8 @@ class StudioWindow(QMainWindow):
                     if mode0 not in ("fit", "stretch"):
                         mode0 = "fit"
                     self.output.set_aspect(mode0, 1920, 1080)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow._apply_telao_format", e)
                 return
         except Exception:
             return
@@ -11637,8 +12416,8 @@ class StudioWindow(QMainWindow):
         mode = "fit"
         try:
             mode = str(self.aspect_combo.currentData() or "fit").lower().strip()
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioWindow._apply_telao_format", e)
         if mode not in ("fit", "stretch"):
             mode = "fit"
 
@@ -11647,8 +12426,8 @@ class StudioWindow(QMainWindow):
         try:
             g = self.output_window.geometry()
             mw, mh = int(g.width()), int(g.height())
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioWindow._apply_telao_format", e)
         if mw < 64 or mh < 64:
             try:
                 idx = int(getattr(self.output_window, "_screen_idx", 0) or 0)
@@ -11679,8 +12458,8 @@ class StudioWindow(QMainWindow):
         # imagem/PDF ainda no ar
         try:
             self.output_window.aspect.set_still_mode(mode)
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioWindow._apply_telao_format", e)
 
         # reforço curto (MPV aplica property com delay) — só aspect, sem push/sync
         def _reinforce():
@@ -11691,15 +12470,15 @@ class StudioWindow(QMainWindow):
                 try:
                     self.output_window.aspect.set_still_mode(mode)
                     self.output_window.aspect._layout_child(defer_video=False)
-                except Exception:
-                    pass
-            except Exception:
-                pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow._apply_telao_format", e)
+            except Exception as e:
+                log_rate_limited("StudioWindow._apply_telao_format", e)
         try:
             QTimer.singleShot(50, _reinforce)
             QTimer.singleShot(180, _reinforce)
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioWindow._apply_telao_format", e)
 
 
     def apply_telao_aspect(self, force_bind=False):
@@ -11715,8 +12494,8 @@ class StudioWindow(QMainWindow):
         try:
             if self._telao_is_open():
                 self._apply_telao_format()
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioWindow.apply_telao_aspect", e)
         try:
             return str(self.aspect_combo.currentData() or "fit")
         except Exception:
@@ -11916,8 +12695,8 @@ class StudioWindow(QMainWindow):
             return
         try:
             self._emergency_save(reason="pre-import")
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow._import_files_safe]", e)
         self._import_busy = True
         self._import_list = list(files)
         self._import_total = len(files)
@@ -11959,8 +12738,8 @@ class StudioWindow(QMainWindow):
             if done % 10 == 0:
                 try:
                     self._emergency_save(reason="import-batch")
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow._import_tick]", e)
             QApplication.processEvents()
             # intervalo: mais folga se VLC/decks ocupados
             delay = 35 if self._vlc_decks_busy() else 5
@@ -11974,13 +12753,13 @@ class StudioWindow(QMainWindow):
         self._import_list = []
         try:
             QApplication.restoreOverrideCursor()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow._import_finish]", e)
         try:
             self.mark_dirty()
             self._emergency_save(reason="post-import")
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow._import_finish]", e)
         err = int(getattr(self, "_import_errors", 0) or 0)
         msg = f"Playlist · {self.playlist.count()} itens"
         if err:
@@ -12407,35 +13186,35 @@ class StudioWindow(QMainWindow):
         """Limpa somente o PVW (não apaga playlist)."""
         try:
             self.pvw.stop()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.clear_pvw]", e)
         self.pvw_path = None
         self.pvw_kind = None
         try:
             self.pvw_aspect.force_blank()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.clear_pvw]", e)
         try:
             self.pvw_file.setText("Nenhum vídeo")
             self.pvw_state.setText("PVW: vazio")
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.clear_pvw]", e)
         try:
             # still preto
             from PySide6.QtGui import QPixmap, QColor
             pix = QPixmap(16, 9)
             pix.fill(QColor(0, 0, 0))
             self.pvw_aspect.show_still(pix)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.clear_pvw]", e)
         self.update_deck_borders()
 
     def clear_pgm(self):
         """Limpa somente o PGM (não apaga playlist)."""
         try:
             self.pgm.stop()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.clear_pgm]", e)
         try:
             self.output.stop()
         except Exception as e:
@@ -12444,21 +13223,21 @@ class StudioWindow(QMainWindow):
         self.pgm_kind = None
         try:
             self.pgm_aspect.force_blank()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.clear_pgm]", e)
         try:
             self.pgm_file.setText("Nada no programa")
             self.pgm_state.setText("PGM: vazio")
             self.set_live_status("OFFLINE")
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.clear_pgm]", e)
         try:
             from PySide6.QtGui import QPixmap, QColor
             pix = QPixmap(16, 9)
             pix.fill(QColor(0, 0, 0))
             self.pgm_aspect.show_still(pix)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.clear_pgm]", e)
         self.update_deck_borders()
 
     def clear_playlist(self):
@@ -12469,7 +13248,16 @@ class StudioWindow(QMainWindow):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             )
             if r != QMessageBox.Yes:
-                return
+                return False
+        # filas de importação antigas não podem despejar itens depois do limpar
+        self._import_gen = getattr(self, "_import_gen", 0) + 1
+        for attr in ("_page_item_queue", "_import_list", "_import_pending"):
+            try:
+                q = getattr(self, attr, None)
+                if isinstance(q, list):
+                    q.clear()
+            except Exception as e:
+                print("[clear import queue]", e)
         self.stop_all()
         self.playlist.clear()
         self.thumbnail_cache.clear()
@@ -12486,6 +13274,7 @@ class StudioWindow(QMainWindow):
         self.set_live_status("OFFLINE")
         self.update_deck_borders()
         self.mark_dirty()
+        return True
 
     def _projects_dir(self):
         d = Path.home() / "Documents" / "A_Media_Presenter" / "Projetos"
@@ -12496,19 +13285,24 @@ class StudioWindow(QMainWindow):
         """Marca projeto para auto-salvar."""
         self._dirty = True
 
+    @staticmethod
+    def _write_json_atomic(path, data):
+        """Escreve via .tmp + os.replace: crash no meio não corrompe o arquivo."""
+        tmp = str(path) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, str(path))
+
     def _autosave_silencioso(self):
-        """Salva em segundo plano a cada ~4s se houver mudanças."""
+        """Salva em segundo plano a cada ~4s se houver mudanças (inclusive vazio)."""
         if not self._dirty:
-            return
-        if self.playlist.count() == 0:
             return
         try:
             path = self._autosave_path or str(self._projects_dir() / "autosave_a_media_presenter.json")
             self._autosave_path = path
             data = self._serializar_projeto()
             data["autosave"] = True
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            self._write_json_atomic(path, data)
             self._dirty = False
         except Exception as e:
             print(f"[autosave] {e}")
@@ -12518,8 +13312,6 @@ class StudioWindow(QMainWindow):
         Grava em autosave + EMERGENCY_autosave.json para recuperação.
         """
         try:
-            if self.playlist.count() == 0 and not self.pvw_path and not self.pgm_path:
-                return False
             data = self._serializar_projeto()
             data["autosave"] = True
             data["emergency"] = True
@@ -12529,15 +13321,12 @@ class StudioWindow(QMainWindow):
             # caminho principal de autosave
             path = self._autosave_path or str(self._projects_dir() / "autosave_a_media_presenter.json")
             self._autosave_path = path
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            self._write_json_atomic(path, data)
             # cópia de emergência dedicada
             try:
-                ep = emergency_project_path()
-                with open(ep, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2, ensure_ascii=False)
-            except Exception:
-                pass
+                self._write_json_atomic(emergency_project_path(), data)
+            except Exception as e:
+                print("[emergency copy]", e)
             self._dirty = False
             return True
         except Exception as e:
@@ -12601,13 +13390,24 @@ class StudioWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Erro", f"Não foi possível abrir:\n{e}")
             return False
+        if not isinstance(data, dict):
+            QMessageBox.critical(self, "Erro", "Arquivo de projeto inválido (formato inesperado).")
+            return False
         self._cancel_pending_thumbs()
-        self.clear_playlist()
-        for entry in data.get("items", []):
+        if not self.clear_playlist():
+            return False  # operador disse "Não": não mistura os dois projetos
+        for entry in data.get("items", []) or []:
+            if not isinstance(entry, dict):
+                continue
             p = entry.get("path")
-            if p and os.path.isfile(p):
+            if not p:
+                continue
+            # "arquivo.pdf#3" e refs crono:// / cam:// não são arquivos comuns
+            if os.path.isfile(split_media_ref(p)[0]) or media_kind(p) in ("crono", "crono_pip", "camera"):
                 self.media_marks[p] = {"in": entry.get("in"), "out": entry.get("out")}
                 self._add_playlist_item(p)
+            else:
+                print("[abrir projeto] item ignorado (não encontrado):", p)
         # Restaura opções
         self.auto_next = bool(data.get("auto_next", True))
         self.auto_next_cb.setChecked(self.auto_next)
@@ -12630,10 +13430,10 @@ class StudioWindow(QMainWindow):
                 break
         # Carrega PVW/PGM se existirem
         pvw = data.get("pvw_path")
-        if pvw and os.path.isfile(pvw):
+        if pvw and (os.path.isfile(split_media_ref(pvw)[0]) or media_kind(pvw) in ("crono", "crono_pip", "camera")):
             self.load_pvw(pvw)
         pgm = data.get("pgm_path")
-        if pgm and os.path.isfile(pgm):
+        if pgm and (os.path.isfile(split_media_ref(pgm)[0]) or media_kind(pgm) in ("crono", "crono_pip", "camera")):
             self._fader_cancel_if_active()
             self._do_cut(pgm)
             self.pause_pgm()
@@ -12641,34 +13441,38 @@ class StudioWindow(QMainWindow):
             self.playlist.setCurrentRow(0)
         self._save_recents(path)
         self._project_path = path
+        # autosave passa a ser DESTE projeto (antes podia sobrescrever o anterior)
+        self._autosave_path = path
+        self._dirty = False
         self.setWindowTitle(f"A Media Presenter | {Path(path).name}")
         return True
 
     def save_playlist(self):
         if self.playlist.count() == 0:
             QMessageBox.information(self, "Salvar", "Playlist vazia.")
-            return
+            return False
         default = str(self._projects_dir() / "projeto_a_media_presenter.json")
         path, _ = QFileDialog.getSaveFileName(
             self, "Salvar Projeto A Media Presenter", default,
             "Projeto A Media Presenter (*.json);;Todos (*.*)"
         )
         if not path:
-            return
+            return False
         if not path.lower().endswith(".json"):
             path += ".json"
         data = self._serializar_projeto()
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            self._write_json_atomic(path, data)
             self._save_recents(path)
             self._autosave_path = path
             self._dirty = False
             self._project_path = path
             self.setWindowTitle(f"A Media Presenter | {Path(path).name}")
             QMessageBox.information(self, "Salvar", f"Projeto salvo:\n{path}")
+            return True
         except Exception as e:
             QMessageBox.critical(self, "Erro", str(e))
+            return False
 
     def load_playlist(self):
         # Menu com recentes + procurar
@@ -12883,7 +13687,7 @@ class StudioWindow(QMainWindow):
         return [p.strip() for p in raw.replace(";", ",").split(",") if p.strip()]
 
     def stt_start(self):
-        if self._stt_worker is not None and self._stt_worker.isRunning():
+        if getattr(self, "_stt_worker", None) is not None and self._stt_worker.isRunning():
             self.lbl_stt_status.setText("Já capturando…")
             return
         mic = None
@@ -12911,6 +13715,7 @@ class StudioWindow(QMainWindow):
         self._stt_worker.partial_ready.connect(self.stt_on_partial)
         self._stt_worker.status.connect(self.stt_on_status)
         self._stt_worker.failed.connect(self.stt_on_fail)
+        self._stt_srt_path = None  # 2ª sessão sem SRT não continua no arquivo antigo
         try:
             if self.stt_srt.isChecked():
                 base = Path.home() / "Documents" / "A_Media_Presenter" / "legendas"
@@ -12920,12 +13725,23 @@ class StudioWindow(QMainWindow):
                 self._stt_srt_idx = 0
         except Exception:
             self._stt_srt_path = None
+        # timer que entrega legendas com delay (antes _stt_flush_delay nunca rodava)
+        if getattr(self, "_stt_delay_timer", None) is None:
+            self._stt_delay_timer = QTimer(self)
+            self._stt_delay_timer.setInterval(200)
+            self._stt_delay_timer.timeout.connect(self._stt_flush_delay)
+        self._stt_delay_timer.start()
         self._stt_worker.start()
         self.lbl_stt_status.setText("Iniciando Vosk…")
 
     def stt_stop(self):
         try:
-            if self._stt_worker is not None:
+            if getattr(self, "_stt_delay_timer", None) is not None:
+                self._stt_delay_timer.stop()
+        except Exception as e:
+            print("[stt delay timer]", e)
+        try:
+            if getattr(self, "_stt_worker", None) is not None:
                 self._stt_worker.stop()
                 self._stt_worker.wait(1200)
         except Exception:
@@ -12966,7 +13782,8 @@ class StudioWindow(QMainWindow):
         except Exception:
             pass
         try:
-            self.stt_edit.setText(text)
+            if not self.stt_edit.hasFocus():
+                self.stt_edit.setText(text)
         except Exception:
             pass
 
@@ -12976,7 +13793,8 @@ class StudioWindow(QMainWindow):
             return
         self._stt_last_text = text
         try:
-            self.stt_edit.setText(text)
+            if not self.stt_edit.hasFocus():
+                self.stt_edit.setText(text)
         except Exception:
             pass
         try:
@@ -13051,6 +13869,13 @@ class StudioWindow(QMainWindow):
             return
         if not text:
             return
+        # correção também vale p/ legenda ainda na fila do delay
+        try:
+            if getattr(self, "_stt_delay_queue", None):
+                when, _old = self._stt_delay_queue[-1]
+                self._stt_delay_queue[-1] = (when, text)
+        except Exception as e:
+            print("[stt apply queue]", e)
         try:
             self.stt_pvw.replace_last(text)
         except Exception:
@@ -13524,7 +14349,15 @@ class StudioWindow(QMainWindow):
         kind = media_kind(ref)
         base, page = split_media_ref(ref)
         if kind == "image":
-            pix = QPixmap(base)
+            # EXIF de orientação (foto de celular em pé): sem isto a
+            # foto aparece deitada no PVW/PGM e no crossfade.
+            reader = QImageReader(base)
+            try:
+                reader.setAutoTransform(True)
+            except Exception:
+                pass
+            img = reader.read()
+            pix = QPixmap.fromImage(img) if not img.isNull() else QPixmap(base)
             if pix.isNull():
                 return pix
             # limita decodificação pesada em fotos 4K+ no PVW
@@ -13567,14 +14400,16 @@ class StudioWindow(QMainWindow):
                     if self.combo_camera.itemText(i) == name:
                         self.combo_camera.setCurrentIndex(i)
                         break
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.load_pvw]", e)
             self.cam_send_to_pvw()
             return
         if kind in ("image", "pdf", "slide"):
             # still para PVW: resolução moderada (mais rápido que 1920)
             pix = self._still_pixmap_for(path, max_w=1280)
             if pix.isNull():
+                print("[load_pvw] still ilegível:", path)
+                self.pvw_state.setText("PVW: falha ao carregar " + Path(split_media_ref(path)[0]).name)
                 if kind in ("pdf", "slide") and not PYMUPDF_OK:
                     QMessageBox.warning(self, "PDF", "Instale: pip install pymupdf")
                 return
@@ -13594,8 +14429,8 @@ class StudioWindow(QMainWindow):
             still_mode = "stretch" if fmt == "stretch" else "fit"
             try:
                 self.pvw_aspect.set_still_mode(still_mode)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.load_pvw]", e)
             self.pvw_aspect.show_still(pix)
             self.pvw_path = path
             self.pvw_kind = kind
@@ -13609,10 +14444,12 @@ class StudioWindow(QMainWindow):
             self.update_deck_borders()
             try:
                 self._inputs_schedule_format("pvw", fmt)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.load_pvw]", e)
             return
         if kind != "video":
+            print("[load_pvw] tipo não suportado:", kind, path)
+            self.pvw_state.setText("PVW: mídia não suportada")
             return
         # troca rápida: se já está carregando, só guarda o último pedido
         if getattr(self, "_loading_pvw", False):
@@ -13628,8 +14465,8 @@ class StudioWindow(QMainWindow):
             try:
                 # aquecimento assíncrono — não trava o clique
                 QTimer.singleShot(30, lambda: self.pvw.warm_buffer(min_secs=2.0, timeout_ms=1800))
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.load_pvw]", e)
             self.pvw_file.setText(Path(path).name)
             self.pvw_state.setText("PVW: " + Path(path).name + "  […]")
             ok = self.pvw.load(path, autoplay=False)
@@ -13650,10 +14487,11 @@ class StudioWindow(QMainWindow):
                 try:
                     fmt = self._media_format_of(path)
                     self._inputs_schedule_format("pvw", fmt)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow.load_pvw]", e)
             else:
-                self.pvw_state.setText("PVW: falha ao carregar")
+                print("[load_pvw] deck recusou o vídeo:", path)
+                self.pvw_state.setText("PVW: falha ao carregar " + Path(path).name)
         finally:
             self._loading_pvw = False
             pending = getattr(self, "_pending_pvw_path", None)
@@ -14124,8 +14962,8 @@ class StudioWindow(QMainWindow):
                     self.output_state.setText("TELÃO: ONLINE")
                     try:
                         self._mirror_pgm_to_all_telao_extras(path)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print("[StudioWindow._push_pgm_to_telao_clean]", e)
                     return True
         except Exception as e:
             print("[push telao]", e)
@@ -14168,16 +15006,16 @@ class StudioWindow(QMainWindow):
                     try:
                         self.output.set_rate(rate)
                         self.output.play()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("StudioWindow._sync_pgm_to_telao_if_open", e)
                     ok = True
                 else:
                     ok = self.output.load(path, autoplay=False, start_ms=t)
                     if ok:
                         try:
                             self.output.set_rate(rate)
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            log_rate_limited("StudioWindow._sync_pgm_to_telao_if_open", e)
                         self.output.play()
                 if ok:
                     # um único alinhamento — evita piscada
@@ -14186,8 +15024,8 @@ class StudioWindow(QMainWindow):
                     self._start_pgm_telao_clock_sync()
                     try:
                         self._mirror_pgm_to_all_telao_extras(path)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("StudioWindow._sync_pgm_to_telao_if_open", e)
                     try:
                         self.apply_telao_aspect(force_bind=False)
                     except Exception as e:
@@ -14204,8 +15042,8 @@ class StudioWindow(QMainWindow):
                     self.output_state.setText("TELÃO: ONLINE")
                     try:
                         self._mirror_pgm_to_all_telao_extras(path)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("StudioWindow._sync_pgm_to_telao_if_open", e)
                     return True
             if kind == "camera":
                 mrl, opts = self._cam_vlc_mrl()
@@ -14284,20 +15122,20 @@ class StudioWindow(QMainWindow):
                 if abs_d >= 120:
                     try:
                         self.output.set_time(pt, exact=False)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("StudioWindow._align_output_to_pgm", e)
                     self._last_telao_seek_ts = now
                 try:
                     self.output.set_rate(base)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow._align_output_to_pgm", e)
                 self._pgm_telao_rate_nudge = 1.0
                 if self.pgm.is_playing():
                     try:
                         if not self.output.is_playing():
                             self.output.play()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("StudioWindow._align_output_to_pgm", e)
                 return
 
             # --- runtime (apresentação): NUNCA seek frequente ---
@@ -14309,8 +15147,8 @@ class StudioWindow(QMainWindow):
                 if abs(float(getattr(self, "_pgm_telao_rate_nudge", 1.0)) - 1.0) > 0.0005:
                     try:
                         self.output.set_rate(base)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("StudioWindow._align_output_to_pgm", e)
                     self._pgm_telao_rate_nudge = 1.0
             elif abs_d < 450:
                 # correção só por velocidade (sem seek = sem frame-repeat)
@@ -14330,28 +15168,28 @@ class StudioWindow(QMainWindow):
                     self._pgm_telao_rate_nudge = nudge
                     try:
                         self.output.set_rate(base * nudge)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("StudioWindow._align_output_to_pgm", e)
             elif abs_d >= 450 and (now - last) >= 3.0:
                 # emergência: 1 soft seek e volta rate 1.0 (raríssimo em show)
                 try:
                     self.output.set_time(pt, exact=False)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow._align_output_to_pgm", e)
                 try:
                     self.output.set_rate(base)
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow._align_output_to_pgm", e)
                 self._pgm_telao_rate_nudge = 1.0
                 self._last_telao_seek_ts = now
 
             if self.pgm.is_playing() and not self.output.is_playing():
                 try:
                     self.output.play()
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow._align_output_to_pgm", e)
+        except Exception as e:
+            log_rate_limited("StudioWindow._align_output_to_pgm", e)
 
     def _tick_pgm_telao_sync(self):
 
@@ -14375,12 +15213,12 @@ class StudioWindow(QMainWindow):
                 try:
                     if self.output.is_playing():
                         self.output.pause()
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow._tick_pgm_telao_sync", e)
                 return
             self._align_output_to_pgm(hard=False)
-        except Exception:
-            pass
+        except Exception as e:
+            log_rate_limited("StudioWindow._tick_pgm_telao_sync", e)
 
 
     def _do_cut(self, path):
@@ -14399,10 +15237,12 @@ class StudioWindow(QMainWindow):
                     if self.combo_camera.itemText(i) == name:
                         self.combo_camera.setCurrentIndex(i)
                         break
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._do_cut_impl]", e)
             mrl, opts = self._cam_vlc_mrl()
             if not mrl:
+                print("[cut cam] sem MRL da câmera:", path)
+                self.pgm_state.setText("PGM: câmera indisponível")
                 return
             self.pgm_path = path
             self.pgm_kind = "camera"
@@ -14432,8 +15272,8 @@ class StudioWindow(QMainWindow):
             self.pgm_state.setText("PGM: " + label)
             try:
                 self.output_state.setText("TELÃO: ONLINE" if self._telao_is_open() else "TELÃO: fechado")
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._do_cut_impl]", e)
             self.set_live_status("LIVE")
             self.trans_state.setText("")
             self.update_deck_borders()
@@ -14442,6 +15282,8 @@ class StudioWindow(QMainWindow):
         if kind in ("image", "pdf", "slide"):
             pix = self._still_pixmap_for(path)
             if pix.isNull():
+                print("[cut] still ilegível:", path)
+                self.pgm_state.setText("PGM: falha ao carregar " + Path(split_media_ref(path)[0]).name)
                 return
             fmt = "source"
             try:
@@ -14463,8 +15305,8 @@ class StudioWindow(QMainWindow):
                 print("[cut stop decks]", e)
             try:
                 self.pgm_aspect.set_still_mode(still_mode)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._do_cut_impl]", e)
             self.pgm_aspect.show_still(pix)
             if self._telao_is_open():
                 try:
@@ -14485,8 +15327,8 @@ class StudioWindow(QMainWindow):
             self.pgm_state.setText("PGM: " + label)
             try:
                 self.output_state.setText("TELÃO: ONLINE" if self._telao_is_open() else "TELÃO: fechado")
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._do_cut_impl]", e)
             self.set_live_status("LIVE")
             self.trans_state.setText("")
             self._update_marks_labels(path)
@@ -14496,10 +15338,12 @@ class StudioWindow(QMainWindow):
                 self._inputs_schedule_format("pgm", fmt)
                 if self._telao_is_open():
                     self._inputs_schedule_format("output", fmt)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._do_cut_impl]", e)
             return
         if kind != "video":
+            print("[cut] tipo não suportado:", kind, path)
+            self.pgm_state.setText("PGM: mídia não suportada")
             return
         # CUT → só PGM. TELÃO só se Fullscreen já estiver aberto (independente).
         try:
@@ -14518,8 +15362,8 @@ class StudioWindow(QMainWindow):
                 self._inputs_schedule_format("pgm", _fmt)
                 if self._telao_is_open():
                     self._inputs_schedule_format("output", _fmt)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._do_cut_impl]", e)
             # Áudio do vídeo entra com o CUT (sincronizado com o play)
             vol = int(self.pgm_vol.value()) if hasattr(self, "pgm_vol") else 100
             try:
@@ -14530,11 +15374,11 @@ class StudioWindow(QMainWindow):
                     self.pgm_mute_btn.setText("🔊")
                     try:
                         self.pgm_mute_btn.setStyleSheet("")
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print("[StudioWindow._do_cut_impl]", e)
                     self.pgm_mute_btn.blockSignals(False)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._do_cut_impl]", e)
             try:
                 self.pgm.set_muted(False)
             except Exception as e:
@@ -14555,8 +15399,14 @@ class StudioWindow(QMainWindow):
             except Exception as e:
                 print("[cut play]", e)
             # reforço de áudio após o demux (mpv aplica volume/mute com delay)
-            def _ensure_pgm_audio(v=vol):
+            self._cut_gen = getattr(self, "_cut_gen", 0) + 1
+            _gen = self._cut_gen
+            def _ensure_pgm_audio(v=vol, gen=_gen, cut_path=path):
+                if gen != getattr(self, "_cut_gen", 0) or self.pgm_path != cut_path:
+                    return  # outro corte/pausa assumiu: não religa contra o operador
                 try:
+                    if hasattr(self, "pgm_mute_btn") and self.pgm_mute_btn.isChecked():
+                        return
                     self.pgm.set_muted(False)
                     self.pgm.set_volume(v)
                     if not self.pgm.is_playing():
@@ -14567,8 +15417,8 @@ class StudioWindow(QMainWindow):
                 QTimer.singleShot(40, _ensure_pgm_audio)
                 QTimer.singleShot(120, _ensure_pgm_audio)
                 QTimer.singleShot(280, _ensure_pgm_audio)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._do_cut_impl]", e)
             if self._telao_is_open():
                 # já no ar: espelha com 1 load/align (sem rajada)
                 try:
@@ -14583,8 +15433,8 @@ class StudioWindow(QMainWindow):
             else:
                 try:
                     self.output_state.setText("TELÃO: fechado")
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow._do_cut_impl]", e)
             self.set_live_status("LIVE")
             self.trans_state.setText("")
             self._update_marks_labels(path)
@@ -14600,6 +15450,9 @@ class StudioWindow(QMainWindow):
                 QTimer.singleShot(350, lambda: self.apply_telao_aspect(force_bind=False))
             except Exception as e:
                 print("[telao aspect]", e)
+        else:
+            print("[cut] deck recusou o vídeo:", path)
+            self.pgm_state.setText("PGM: falha ao carregar " + Path(path).name)
 
 
     # ============================================================
@@ -14797,6 +15650,21 @@ class StudioWindow(QMainWindow):
                 print("[fader] rect TELÃO:", e)
         return rects
 
+    def _fader_max_decode_w(self):
+        """Teto de decodificação do fader conforme a superfície.
+
+        Decodificar/upload 1920 p/ um monitor PGM de ~900 px só
+        queima CPU e gera judder; com telão 1080p aberto, usa 1920.
+        Mínimo 1280 p/ não perder qualidade se a janela crescer.
+        """
+        try:
+            widths = [r.width() for _k, r, _a in self._fader_surface_rects()]
+            if widths:
+                return int(max(1280, min(FADER_MAX_W, max(widths) * 1.25)))
+        except Exception:
+            pass
+        return FADER_MAX_W
+
     def _fader_still_image(self, path):
         """Still exatamente como exibido (formato SRC/WS/4:3 aplicado)."""
         pix = self._still_pixmap_for(path, max_w=1920)
@@ -14808,7 +15676,7 @@ class StudioWindow(QMainWindow):
             pix = self._format_pixmap_for_mode(pix, fmt)
         except Exception as e:
             print("[pvw format]", e)
-        img = pix.toImage().convertToFormat(QImage.Format_RGB888)
+        img = pix.toImage().convertToFormat(QImage.Format_RGBA8888)
         return img, img.width() / max(1, img.height()), fmt == "stretch"
 
     def _fader_video_aspect(self, path):
@@ -14844,10 +15712,10 @@ class StudioWindow(QMainWindow):
             data = bytes(data)
             if fmt in ("bgr0", "bgra"):
                 img = QImage(data, w, h, stride, QImage.Format_RGB32).copy()
-                return img.rgbSwapped().convertToFormat(QImage.Format_RGB888)
+                return img.rgbSwapped().convertToFormat(QImage.Format_RGBA8888)
             if fmt in ("rgb0", "rgba"):
                 img = QImage(data, w, h, stride, QImage.Format_RGBX8888).copy()
-                return img.convertToFormat(QImage.Format_RGB888)
+                return img.convertToFormat(QImage.Format_RGBA8888)
             print("[fader] screenshot-raw formato desconhecido:", fmt)
             return None
         except Exception as e:
@@ -14901,16 +15769,23 @@ class StudioWindow(QMainWindow):
         if not st:
             return
         g_out, g_in = fader_audio_gains(alpha)
-        try:
-            if getattr(self, "pgm", None) is not None:
-                self.pgm.set_volume(int(round(st["cfg"] * g_out)))
-        except Exception:
-            pass
-        if st.get("cross"):
+        vol_out = int(round(st["cfg"] * g_out))
+        vol_in = int(round(st["cfg"] * g_in))
+        # Só manda p/ o MPV quando o inteiro muda (degrau audível é
+        # o inteiro; repetir o mesmo valor a 125 Hz só gera churn).
+        if st.get("last_out") != vol_out:
+            st["last_out"] = vol_out
             try:
-                self.pvw.set_volume(int(round(st["cfg"] * g_in)))
-            except Exception:
-                pass
+                if getattr(self, "pgm", None) is not None:
+                    self.pgm.set_volume(vol_out)
+            except Exception as e:
+                print("[fader audio pgm]", e)
+        if st.get("cross") and st.get("last_in") != vol_in:
+            st["last_in"] = vol_in
+            try:
+                self.pvw.set_volume(vol_in)
+            except Exception as e:
+                print("[fader audio pvw]", e)
 
     def _fader_audio_commit(self):
         # _do_cut_impl já pôs o PGM no volume configurado. PVW volta ao
@@ -14947,6 +15822,17 @@ class StudioWindow(QMainWindow):
     def _fader_commit(self, target, elapsed_ms):
         self._fader_seek_target_ms = None
         self._fader_commit_ts = time.time()
+        self._fader_hold_samples = []
+        # Silencia o áudio cross do PVW ANTES de o PGM assumir no
+        # volume cheio: os dois tocando o mesmo conteúdo com atraso
+        # de load vira eco/clique no corte final.
+        st = getattr(self, "_fader_audio_state", None) or {}
+        if st.get("cross"):
+            try:
+                self.pvw.set_volume(0)
+                self.pvw.pause()
+            except Exception as e:
+                print("[fader commit pvw]", e)
         self._do_cut_impl(target)
         if media_kind(target) == "video":
             target_ms = int(self._fader_marks_in_ms(target) + max(0, int(elapsed_ms or 0)))
@@ -14964,13 +15850,33 @@ class StudioWindow(QMainWindow):
                 pass
 
     def _fader_hold_done(self):
-        if getattr(self, "_fader_seek_target_ms", None) is None:
+        """MPV já está no quadro que o overlay mostra?
+
+        Exige: tempo mínimo desde o corte (load+paint), time-pos
+        perto do alvo do overlay e avançando (não preso no seek).
+        O overlay continua tocando o vídeo enquanto isso, então
+        esperar um pouco mais não congela nada.
+        """
+        commit_ts = float(getattr(self, "_fader_commit_ts", 0) or 0)
+        if time.time() - commit_ts < 0.12:
+            return False
+        target = getattr(self, "_fader_seek_target_ms", None)
+        if target is None:
             # still: corte síncrono; só espera o próximo paint
-            return (time.time() - float(getattr(self, "_fader_commit_ts", 0) or 0)) > 0.06
+            return True
         try:
-            return int(self.pgm.time() or 0) >= self._fader_seek_target_ms - 150
+            pos = int(self.pgm.time() or 0)
         except Exception:
             return False
+        # alvo do overlay avança junto com o relógio da transição
+        overlay_target = target + int((time.time() - commit_ts) * 1000)
+        samples = getattr(self, "_fader_hold_samples", None)
+        if samples is None:
+            samples = self._fader_hold_samples = []
+        samples.append(pos)
+        del samples[:-3]
+        advancing = len(samples) >= 2 and samples[-1] > samples[0]
+        return advancing and pos >= overlay_target - 120
 
     def _fader_set_ui(self, alpha):
         try:
@@ -14982,7 +15888,12 @@ class StudioWindow(QMainWindow):
             pass
 
     def _fader_on_progress(self, alpha):
-        if not getattr(self, "_fader_manual_dragging", False):
+        if getattr(self, "_fader_manual_dragging", False):
+            return
+        # UI a ~30 Hz basta p/ a alavanca; 125 Hz só rouba CPU do tick
+        last = float(getattr(self, "_fader_ui_alpha", -1.0))
+        if abs(alpha - last) >= 0.01 or alpha in (0.0, 1.0):
+            self._fader_ui_alpha = alpha
             self._fader_set_ui(alpha)
 
     def _fader_on_failed(self):
@@ -15375,20 +16286,20 @@ class StudioWindow(QMainWindow):
         with MotorGuard("studio:play_pgm"):
             try:
                 self.pgm.set_rate(self.current_rate)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.play_pgm]", e)
             try:
                 if self._telao_is_open():
                     self.output.set_rate(self.current_rate)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.play_pgm]", e)
             PgmTelaoMotor.transport(self, "play")
             try:
                 self.pgm.set_muted(self.pgm_mute_btn.isChecked())
                 if not self.pgm_mute_btn.isChecked():
                     self.pgm.set_volume(self.pgm_vol.value())
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.play_pgm]", e)
             if self.pgm_path:
                 self.set_live_status("LIVE")
             self.update_deck_borders()
@@ -15445,7 +16356,7 @@ class StudioWindow(QMainWindow):
         except Exception:
             pass
 
-    def seek_pgm(self, v):
+    def seek_pgm(self, v, _retry=0, _path=None):
         """Timeline: arraste = só PGM (leve). Release = PgmTelaoMotor.seek_pair."""
         if self.transition_running or self.ftb_running:
             return
@@ -15453,32 +16364,29 @@ class StudioWindow(QMainWindow):
             return
         self._seeking_pgm = True
         self._seek_guard_until = time.time() + 2.0
+        if _path is not None and _path != self.pgm_path:
+            return  # mídia trocou: retry antigo não seeka o vídeo novo
         leng = StudioTimelineMotor.safe_length(self.pgm)
         if leng <= 0:
-            try:
-                QTimer.singleShot(150, lambda vv=v: self.seek_pgm(vv))
-            except Exception:
-                pass
+            if _retry < 20:  # teto ~3s (stream/live sem duração não gira p/ sempre)
+                try:
+                    QTimer.singleShot(150, lambda vv=v, r=_retry + 1, pp=self.pgm_path:
+                                      self.seek_pgm(vv, _retry=r, _path=pp))
+                except Exception as e:
+                    print("[seek pgm retry]", e)
             return
         v = max(0, min(1000, int(v)))
         t_ms = StudioTimelineMotor.clamp_ms(int(leng * v / 1000), leng)
         self._last_pgm_seek_ms = t_ms
         try:
             self.pgm.set_time(t_ms, exact=True)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.seek_pgm]", e)
 
     def _seek_pgm_release(self):
         """Soltou: seek_pair (PGM exact → TELÃO no time real do PGM) + play se preciso."""
+        # respeita o estado real: pausado antes do arraste = continua pausado
         was = bool(getattr(self, "_pgm_was_playing_before_seek", False))
-        if not hasattr(self, "_pgm_was_playing_before_seek"):
-            was = True
-        try:
-            if not was and self.pgm_path:
-                if "LIVE" in str(self.live.text()):
-                    was = True
-        except Exception:
-            pass
         self._seek_guard_until = time.time() + 1.5
         with MotorGuard("timeline:pgm-release"):
             leng = StudioTimelineMotor.safe_length(self.pgm)
@@ -15490,17 +16398,20 @@ class StudioWindow(QMainWindow):
             self._pgm_was_playing_before_seek = False
 
 
-    def seek_pvw(self, v):
+    def seek_pvw(self, v, _retry=0, _path=None):
         """Timeline PVW (Studio) — seek preciso; nunca troca item da playlist."""
         if self.pvw_kind != "video":
             return
+        if _path is not None and _path != self.pvw_path:
+            return
         self._seeking_pvw = True
         ok = StudioTimelineMotor.seek_ratio(self.pvw, v, mirror=None)
-        if not ok:
+        if not ok and _retry < 20:
             try:
-                QTimer.singleShot(150, lambda vv=v: self.seek_pvw(vv))
-            except Exception:
-                pass
+                QTimer.singleShot(150, lambda vv=v, r=_retry + 1, pp=self.pvw_path:
+                                  self.seek_pvw(vv, _retry=r, _path=pp))
+            except Exception as e:
+                print("[seek pvw retry]", e)
 
     def _seek_pvw_release(self):
         self._seeking_pvw = False
@@ -15561,8 +16472,8 @@ class StudioWindow(QMainWindow):
                 self.pgm.set_rate(self.current_rate)
                 try:
                     self.output.set_rate(self.current_rate)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow.play_next_auto]", e)
                 self._apply_in_point(self.pgm_path)
                 self.pgm.play()
                 if self._telao_is_open():
@@ -15573,18 +16484,21 @@ class StudioWindow(QMainWindow):
         if not getattr(self, "auto_next", True):
             self.set_live_status("FIM")
             return
+        # parte do item NO AR (pgm_path); seleção é só fallback —
+        # clicar outro item p/ preparar o PVW não muda a sequência
+        row = -1
         try:
-            row = int(self.playlist.currentRow())
-        except Exception:
+            for i in range(self.playlist.count()):
+                it = self.playlist.item(i)
+                if it and it.data(Qt.UserRole) == self.pgm_path:
+                    row = i
+                    break
+        except Exception as e:
+            print("[play_next row]", e)
             row = -1
         if row < 0:
-            # tenta achar o item do pgm_path na playlist
             try:
-                for i in range(self.playlist.count()):
-                    it = self.playlist.item(i)
-                    if it and it.data(Qt.UserRole) == self.pgm_path:
-                        row = i
-                        break
+                row = int(self.playlist.currentRow())
             except Exception:
                 row = -1
         if row < 0:
@@ -15604,8 +16518,8 @@ class StudioWindow(QMainWindow):
             return
         try:
             self.playlist.setCurrentRow(next_row)
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow.play_next_auto]", e)
         # carrega e corta direto (mais confiável que só take())
         self._fader_cancel_if_active()
         try:
@@ -15622,8 +16536,8 @@ class StudioWindow(QMainWindow):
             print("[play_next cut]", e)
             try:
                 self.take()
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.play_next_auto]", e)
 
     def set_live_status(self, status):
         if status == "LIVE":
@@ -15769,8 +16683,13 @@ class StudioWindow(QMainWindow):
             except Exception:
                 playing = False
             out_hit = marks.get("out") is not None and cur >= marks["out"]
-            # terminou: out-point, near end, ou eof e não tocando
-            if out_hit or near_end or (ended and not playing):
+            # terminou: out-point/near-end só TOCANDO (pausado perto do fim
+            # não corta sozinho); eof confirmado também avança. PPT tem
+            # navegação própria — auto-next aqui pularia um slide.
+            if not getattr(self, "modo_ppt", False) and (
+                (playing and (out_hit or near_end))
+                or (ended and not playing and leng > 500 and cur >= leng - 300)
+            ):
                 self.play_next_auto()
 
         self.update_deck_borders()
@@ -16138,8 +17057,8 @@ class StudioWindow(QMainWindow):
             if not self._telao_is_open():
                 return
             self._apply_telao_format()
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow._on_telao_geometry_change]", e)
 
 
     def _telao_after_fullscreen_open(self):
@@ -16210,22 +17129,22 @@ class StudioWindow(QMainWindow):
             self._telao_user_open = False
             try:
                 self._stop_pgm_telao_clock_sync()
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow.toggle_output", e)
             try:
                 self.output.pause()
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow.toggle_output", e)
             try:
                 ov = getattr(self, "telao_cam_overlay", None)
                 if ov is not None:
                     ov.hide()
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow.toggle_output", e)
             try:
                 self._close_extra_telao_windows()
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow.toggle_output", e)
             try:
                 ow = self.output_window
                 if ow.isFullScreen():
@@ -16234,17 +17153,17 @@ class StudioWindow(QMainWindow):
             except Exception:
                 try:
                     self.output_window.hide()
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow.toggle_output", e)
             try:
                 self.output_button.setText("Fullscreen")
                 self.output_button.setObjectName("telaoBtnOff")
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow.toggle_output", e)
             try:
                 self.output_state.setText("TELÃO: fechado")
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow.toggle_output", e)
             self._fullscreen_btn_alive()
             return
 
@@ -16271,13 +17190,13 @@ class StudioWindow(QMainWindow):
                         idx = self._safe_telao_monitor_index()
                     try:
                         self._close_extra_telao_windows()
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("StudioWindow.toggle_output", e)
                     self.output_window.move_to_screen(int(idx), fullscreen=True)
                     try:
                         self.output_state.setText("TELÃO: Monitor %d" % (int(idx) + 1))
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        log_rate_limited("StudioWindow.toggle_output", e)
             except Exception as e:
                 print("[Fullscreen place]", e)
 
@@ -16298,16 +17217,16 @@ class StudioWindow(QMainWindow):
                 self._telao_user_open = False
                 try:
                     self.output_state.setText("TELÃO: falha ao abrir — tente de novo")
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow.toggle_output", e)
                 self._fullscreen_btn_alive()
                 return
 
             try:
                 self.output_button.setText("Fullscreen")
                 self.output_button.setObjectName("telaoBtnOn")
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow.toggle_output", e)
             self._fullscreen_btn_alive()
 
             def _after_open():
@@ -16316,8 +17235,8 @@ class StudioWindow(QMainWindow):
                 # 1 format + 1 push (dois pushes = duas piscadas)
                 try:
                     self._apply_telao_format()
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow.toggle_output", e)
                 path = getattr(self, "pgm_path", None)
                 if path:
                     try:
@@ -16326,16 +17245,16 @@ class StudioWindow(QMainWindow):
                         print("[telao push]", e)
                 try:
                     self._start_pgm_telao_clock_sync()
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow.toggle_output", e)
                 try:
                     self._ensure_telao_watchdog()
                 except Exception as e:
                     print("[telao sync]", e)
                 try:
                     self._restore_cam_overlay_on_telao()
-                except Exception:
-                    pass
+                except Exception as e:
+                    log_rate_limited("StudioWindow.toggle_output", e)
                 self._fullscreen_btn_alive()
 
             QTimer.singleShot(60, _after_open)
@@ -16353,8 +17272,8 @@ class StudioWindow(QMainWindow):
                 self._telao_user_open = False
             try:
                 self.output_state.setText("TELÃO: erro — %s" % e)
-            except Exception:
-                pass
+            except Exception as e:
+                log_rate_limited("StudioWindow.toggle_output", e)
             self._fullscreen_btn_alive()
 
 
@@ -16425,14 +17344,14 @@ class StudioWindow(QMainWindow):
                 if getattr(self, "ftb_running", False):
                     self.ftb_timer.stop()
                     self.ftb_running = False
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.toggle_modo_ppt]", e)
             try:
                 if getattr(self, "ppt_fade_running", False):
                     self.ppt_fade_timer.stop()
                     self.ppt_fade_running = False
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow.toggle_modo_ppt]", e)
 
             self.modo_ppt = bool(checked)
 
@@ -16440,19 +17359,19 @@ class StudioWindow(QMainWindow):
                 try:
                     self.modo_ppt_btn.setObjectName("pptButtonOn")
                     self.modo_ppt_btn.setStyle(self.modo_ppt_btn.style())
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow.toggle_modo_ppt]", e)
                 try:
                     self.trans_state.setText("MODO PPT")
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow.toggle_modo_ppt]", e)
                 try:
                     self.take_btn.setEnabled(False)
                     self.cut_btn.setEnabled(False)
                     self.transition_combo.setEnabled(False)
                     self.duration_spin.setEnabled(False)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow.toggle_modo_ppt]", e)
                 try:
                     row = self.playlist.currentRow()
                     if row < 0 and self.playlist.count() > 0:
@@ -16473,19 +17392,19 @@ class StudioWindow(QMainWindow):
                 try:
                     self.modo_ppt_btn.setObjectName("pptButtonOff")
                     self.modo_ppt_btn.setStyle(self.modo_ppt_btn.style())
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow.toggle_modo_ppt]", e)
                 try:
                     self.trans_state.setText("")
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow.toggle_modo_ppt]", e)
                 try:
                     self.take_btn.setEnabled(True)
                     self.cut_btn.setEnabled(True)
                     self.transition_combo.setEnabled(True)
                     self.duration_spin.setEnabled(True)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow.toggle_modo_ppt]", e)
                 try:
                     if self._telao_is_open() and getattr(self, "pgm_kind", None) == "video":
                         self._start_pgm_telao_clock_sync()
@@ -16541,24 +17460,22 @@ class StudioWindow(QMainWindow):
         self._ppt_anchor_row = row
         self._ppt_anchor_fresh = False
         self._ppt_pending_start_row = None
-        self._amp_inputs = []  # legado; motor real = InputsMotor
-        self._inputs_motor = None
         try:
             self.playlist.setCurrentRow(row)
             self.playlist.scrollToItem(self.playlist.item(row))
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow._ppt_go_to_row]", e)
         # cancela fade em andamento se for corte duro do mouse
         if force_hard and getattr(self, "ppt_fade_running", False):
             try:
                 self.ppt_fade_timer.stop()
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._ppt_go_to_row]", e)
             self.ppt_fade_running = False
             try:
                 self._set_deck_fade(1.0)
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._ppt_go_to_row]", e)
         use_fade = False
         if not force_hard:
             try:
@@ -16579,12 +17496,12 @@ class StudioWindow(QMainWindow):
                 print("[ppt go_to_row]", e)
             try:
                 QTimer.singleShot(30, lambda r=row: self._ppt_load_next_preview(r))
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._ppt_go_to_row]", e)
         try:
             self.trans_state.setText(f"PPT · slide {row+1}/{n}")
-        except Exception:
-            pass
+        except Exception as e:
+            print("[StudioWindow._ppt_go_to_row]", e)
 
     def _ppt_current_index(self):
         """Índice do item no ar: âncora do clique > match PGM > seleção.
@@ -16681,6 +17598,13 @@ class StudioWindow(QMainWindow):
         if row < 0:
             row = max(0, sel)
         novo = max(0, min(n - 1, row + int(step)))
+        if novo == row:
+            try:
+                self.trans_state.setText(
+                    "PPT · fim da apresentação" if step > 0 else "PPT · início da apresentação")
+            except Exception:
+                pass
+            return
         self._ppt_go_to_row(novo)
 
 
@@ -16689,11 +17613,15 @@ class StudioWindow(QMainWindow):
         n = self.playlist.count()
         nxt = current_row + 1
         if nxt < n:
-            self.load_pvw(self.playlist.item(nxt).data(Qt.UserRole))
+            it = self.playlist.item(nxt)
+            if it is not None:
+                self.load_pvw(it.data(Qt.UserRole))
         else:
             # último item: PVW mostra o próprio atual
             if 0 <= current_row < n:
-                self.load_pvw(self.playlist.item(current_row).data(Qt.UserRole))
+                it = self.playlist.item(current_row)
+                if it is not None:
+                    self.load_pvw(it.data(Qt.UserRole))
             self.pvw_state.setText("PVW: fim da playlist")
 
     def _start_ppt_fade(self, path, novo_row):
@@ -16723,15 +17651,15 @@ class StudioWindow(QMainWindow):
             try:
                 if self.pgm_kind == "video" and not self.pgm._user_muted:
                     self.pgm.set_volume(int(self.pgm_vol.value() * (1.0 - progress)))
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._ppt_fade_step]", e)
             if self.ppt_fade_current >= steps:
                 path, novo = self.ppt_fade_target
                 self.playlist.setCurrentRow(novo)
                 try:
                     self.playlist.scrollToItem(self.playlist.item(novo))
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow._ppt_fade_step]", e)
                 if path:
                     self._do_cut(path)
                 self._ppt_load_next_preview(novo)
@@ -16744,15 +17672,15 @@ class StudioWindow(QMainWindow):
             try:
                 if self.pgm_kind == "video" and not self.pgm._user_muted:
                     self.pgm.set_volume(int(self.pgm_vol.value() * progress))
-            except Exception:
-                pass
+            except Exception as e:
+                print("[StudioWindow._ppt_fade_step]", e)
             if self.ppt_fade_current >= steps:
                 self._set_deck_fade(1.0)
                 try:
                     if self.pgm_kind == "video":
                         self.pgm.set_volume(self.pgm_vol.value())
-                except Exception:
-                    pass
+                except Exception as e:
+                    print("[StudioWindow._ppt_fade_step]", e)
                 self.ppt_fade_running = False
                 self.ppt_fade_timer.stop()
                 self.trans_state.setText("MODO PPT")
@@ -16821,11 +17749,15 @@ class StudioWindow(QMainWindow):
             self.yt_progress.setValue(100)
             nome = Path(path).name
             self.yt_status.setText(f"Na playlist · {nome}")
-            item = QListWidgetItem(nome)
-            item.setData(Qt.UserRole, path)
-            self.yt_list.insertItem(0, item)
-            self._add_playlist_item(path, kind="video")
-            self.mark_dirty()
+            if not any(self.yt_list.item(i).data(Qt.UserRole) == path
+                       for i in range(self.yt_list.count())):
+                item = QListWidgetItem(nome)
+                item.setData(Qt.UserRole, path)
+                self.yt_list.insertItem(0, item)
+            if not any(self.playlist.item(i).data(Qt.UserRole) == path
+                       for i in range(self.playlist.count())):
+                self._add_playlist_item(path, kind="video")
+                self.mark_dirty()
             # seleciona o item na playlist (não manda ao PGM)
             if self.yt_auto_play.isChecked():
                 for i in range(self.playlist.count()):
@@ -17069,6 +18001,10 @@ class StudioWindow(QMainWindow):
         except Exception:
             pass
         if self.crono_count_down and self.total_seconds <= 0 and not getattr(self, "crono_expired_active", False):
+            try:
+                self.lbl_crono_overtime.setText("Defina o tempo antes de iniciar (regressiva em 00:00).")
+            except Exception:
+                print("[crono] regressiva sem tempo definido")
             return
         # se estava em excedente e der play de novo sem limpar, só segue o atraso
         self.crono_running = True
@@ -19549,6 +20485,10 @@ class StudioWindow(QMainWindow):
 
     def closeEvent(self, event):
         try:
+            self._save_operator_settings()
+        except Exception as e:
+            print("[close config operador]", e)
+        try:
             self._cancel_visual_transition()
         except Exception as e:
             print("[close cancel transition]", e)
@@ -19591,12 +20531,13 @@ class StudioWindow(QMainWindow):
                         dest = getattr(self, "_project_path", None)
                         if dest and os.path.isfile(dest):
                             data = self._serializar_projeto()
-                            with open(dest, "w", encoding="utf-8") as f:
-                                json.dump(data, f, indent=2, ensure_ascii=False)
+                            self._write_json_atomic(dest, data)
                             self._dirty = False
                             self._project_path = dest
-                        else:
-                            self.save_playlist()
+                        elif not self.save_playlist() and self.playlist.count() > 0:
+                            # cancelou o diálogo de salvar: volta ao programa
+                            event.ignore()
+                            return
                     except Exception as e:
                         print("[close save]", e)
                         try:
@@ -19610,6 +20551,29 @@ class StudioWindow(QMainWindow):
                 self._emergency_save(reason="close")
             except Exception:
                 pass
+            # para workers/threads p/ não fechar com QThread rodando nem órfãos
+            try:
+                if getattr(self, "_yt_worker", None) is not None and self._yt_worker.isRunning():
+                    self._yt_worker.cancel()
+                    self._yt_worker.wait(4000)
+            except Exception as e:
+                print("[close yt]", e)
+            try:
+                if getattr(self, "_stt_worker", None) is not None:
+                    self.stt_stop()
+            except Exception as e:
+                print("[close stt]", e)
+            for _attr in ("_slide_worker", "_ia_worker", "_thumb_worker"):
+                try:
+                    _w = getattr(self, _attr, None)
+                    if _w is not None and hasattr(_w, "isRunning") and _w.isRunning():
+                        if hasattr(_w, "stop"):
+                            _w.stop()
+                        elif hasattr(_w, "cancel"):
+                            _w.cancel()
+                        _w.wait(2500)
+                except Exception as e:
+                    print(f"[close {_attr}]", e)
             # fecha popouts independentes
             for role in ("pvw", "pgm"):
                 win = getattr(self, f"_popout_{role}", None)
