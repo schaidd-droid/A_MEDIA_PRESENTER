@@ -1,2 +1,97 @@
-# A_MEDIA_PRESENTER
-A Media Presenter — studio de mídia PVW/PGM/TELÃO estilo vMix (PySide6 + MPV)
+# A Media Presenter
+
+Studio de mídia para apresentações ao vivo, no estilo vMix: **Preview (PVW)**,
+**Program (PGM)** e saída para **telão**, com motor de vídeo MPV.
+
+Projeto pessoal, em evolução constante — feito para o uso real em palco/igreja/
+eventos, não é um produto comercial acabado.
+
+## Recursos principais
+
+- **Transição PVW → PGM estilo vMix/OBS** (novidade da v2.0.0):
+  - **FADE** com crossfade real composto na placa de vídeo, para qualquer
+    combinação (imagem ↔ imagem, imagem ↔ vídeo, vídeo ↔ vídeo, slides/PDF);
+  - **fader manual horizontal** sob os monitores: arrastar mistura ao vivo,
+    soltar depois da metade completa a transição, antes volta sem cortar;
+  - **DIP** (pelo preto), **CUT** e **FTB** (fade to black);
+  - áudio em crossfade acompanhando a transição.
+- **Playlist** com miniaturas e duração, marcas IN/OUT, auto-next e loop.
+- **Inputs** numerados (tiles estilo vMix) com envio rápido para PVW/PGM.
+- **Modo PPT**: slides/PDF em sequência com fade entre páginas.
+- **Telão**: saída em outro monitor, com formato configurável (SRC/WS/4:3/Stretch).
+- **Câmeras** (webcam/captura) como entrada, com recorte e overlay.
+- **Legendas** para o telão e transcrição offline opcional (Vosk).
+- **Download** de vídeos públicos (YouTube, Vimeo, TikTok etc.) via yt-dlp.
+- **Cronômetro/relógio** de apresentador embutido.
+- **Assistente de IA local** opcional (Ollama).
+- Medidores de áudio (VU), projetos salvos em JSON e autosave de emergência.
+
+## Baixar a build pronta (Windows)
+
+1. Abra a aba **Actions** deste repositório no GitHub.
+2. Clique na execução mais recente de **Build Windows app** com sucesso.
+3. Desça até a seção **Artifacts** e baixe **A_Media_Presenter_windows**.
+4. Extraia o zip e abra **A_Media_Presenter.exe**.
+   - Na primeira vez o Windows SmartScreen pode avisar: clique em
+     **Mais informações → Executar assim mesmo**.
+   - A build já inclui libmpv, ffmpeg e yt-dlp — não precisa instalar nada.
+   - Opcional: coloque um `a_media_presenter_logo.png` ao lado do `.exe`
+     para exibir sua logo no topo do programa.
+
+## Rodar do código-fonte (Windows)
+
+Pré-requisitos: Python 3.12 e a **libmpv** de desenvolvimento.
+
+```powershell
+git clone <url-deste-repositorio>
+cd A_MEDIA_PRESENTER
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python A_Media_Presenter.py
+```
+
+- **libmpv**: baixe o pacote `mpv-dev-x86_64-*.7z` mais recente em
+  [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases),
+  extraia e coloque a **`libmpv-2.dll`** na mesma pasta do
+  `A_Media_Presenter.py` (o programa também procura em
+  `Documentos\A_Media_Presenter` e em pastas comuns do mpv).
+- **ffmpeg**: recomendado no PATH (miniaturas, VU e junção de downloads).
+  Sem ele o programa abre, mas perde esses recursos.
+- **yt-dlp**: para a página de Download — `pip install -U yt-dlp`
+  ou o `yt-dlp.exe` ao lado do programa.
+- Recursos opcionais: `pip install ollama` (IA local) e
+  `pip install vosk` (legendas automáticas, requer modelo do Vosk).
+
+Verificação rápida da versão (sem abrir a interface):
+
+```powershell
+python A_Media_Presenter.py --versao
+```
+
+## Atalhos principais
+
+| Tecla | Ação |
+|---|---|
+| Enter | TAKE (ou carrega no PVW) |
+| C | CUT |
+| Espaço | Play/pause do PGM |
+| B | FTB (fade to black) |
+| P | Modo PPT |
+| F11 | PGM em tela cheia |
+| Esc | Sai de tela cheia / cancela |
+| Ctrl+O | Adicionar mídias |
+| Ctrl+S | Salvar projeto |
+| Ctrl+L | Abrir projeto |
+| Setas / PgUp / PgDn | Navegar na playlist |
+| Delete | Remover item selecionado |
+| Ctrl+1…9 | Input → PVW |
+| Ctrl+Shift+1…9 | Input → PGM |
+| Ctrl+Shift+Espaço | Cronômetro play/pause |
+| Ctrl+Shift+R | Zerar cronômetro |
+
+## Estrutura
+
+O programa é um único arquivo, `A_Media_Presenter.py` (PySide6 + python-mpv).
+A build do Windows é gerada pelo GitHub Actions
+(`.github/workflows/build-windows.yml`) com PyInstaller.
