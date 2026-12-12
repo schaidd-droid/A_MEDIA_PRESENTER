@@ -8,15 +8,28 @@ eventos, não é um produto comercial acabado.
 
 ## Recursos principais
 
-- **Transição PVW → PGM estilo vMix/OBS** (v2.0.0, refinada na v2.1.0):
-  - **FADE** com crossfade real composto na placa de vídeo, para qualquer
-    combinação (imagem ↔ imagem, imagem ↔ vídeo, vídeo ↔ vídeo, slides/PDF);
+- **Transição PVW → PGM estilo vMix/OBS** (v3.0.0 — compositor permanente):
+  - PGM e PVW vivem como texturas na placa de vídeo (render API do
+    libmpv) e um shader mistura os dois a cada quadro da tela —
+    não existe "modo transição", igual ao vMix/OBS. Sem overlay,
+    sem decodificação paralela e sem seek no fim: ao completar,
+    os decks trocam de papel;
+  - **FADE** com alpha linear (como o Fade do OBS), **DIP** pelo
+    preto, **CUT** e **FTB** (fade to black), para qualquer
+    combinação (imagem ↔ imagem, imagem ↔ vídeo, vídeo ↔ vídeo,
+    slides/PDF);
   - **fader manual horizontal** sob os monitores: arrastar mistura ao vivo,
     soltar depois da metade completa a transição, antes volta sem cortar;
-  - **DIP** (pelo preto), **CUT** e **FTB** (fade to black);
+  - o **telão desenha a mesma imagem composta** do PGM (sem segundo
+    player, sem sincronização de relógio);
   - áudio em crossfade acompanhando a transição;
   - vídeos/fotos de celular (rotação no metadado/EXIF) entram em pé
-    na transição, sem quadro deitado.
+    na transição, sem quadro deitado;
+  - **fallback automático**: se a render API/OpenGL falhar na
+    máquina, o programa volta sozinho ao comportamento da v2.1.0.
+    Para desligar o compositor manualmente: `"compositor": false`
+    dentro de `"operador"` no `config.json`
+    (Documentos/A_Media_Presenter), ou `--sem-compositor`.
 - **Playlist** com miniaturas e duração, marcas IN/OUT, auto-next e loop.
 - **Inputs** numerados (tiles estilo vMix) com envio rápido para PVW/PGM.
 - **Modo PPT**: slides/PDF em sequência com fade entre páginas.

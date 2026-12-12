@@ -3,6 +3,28 @@
 A Media Presenter
 Studio de mídia com MPV (PVW | Controles | PGM | TELÃO)
 
+v3.0.0 — Compositor permanente estilo vMix/OBS (render API libmpv):
+- PGM e PVW renderizam via vo=libmpv + MpvRenderContext para
+  texturas OpenGL dentro de um QOpenGLWidget permanente na área do
+  PGM; o shader mistura os dois lados com uniform t (0=PGM,
+  1=PVW). Não existe mais "modo transição": sem janela overlay,
+  sem decodificação paralela e sem seek de handoff no fim — ao
+  completar, os decks trocam de papel (como vMix/OBS).
+- TELÃO (e telões extras) desenham a mesma textura composta, com
+  contextos OpenGL compartilhados. Monitor PVW desenha a textura
+  do lado PVW. Stills (imagem/PDF/slide/cronômetro) viram textura
+  e misturam igual a vídeo.
+- Pacing por vsync (frameSwapped + report_swap), t sempre de
+  relógio/fader, BLOCK_FOR_TARGET_TIME=0, alpha LINEAR (como o
+  Fade do OBS), áudio equal-power entre os decks.
+- hwdec=auto-safe nos decks do compositor, com log de
+  hwdec-current e do tempo de render/frame (estilo Render Time).
+- Fallback total e automático: sem render API/OpenGL (ou com
+  "compositor": false no config.json, --sem-compositor ou
+  AMP_COMPOSITOR=0), volta ao comportamento da v2.1.0 (decks por
+  wid + GpuFaderEngine). Câmera/cronômetro PIP seguem no caminho
+  antigo quando o compositor não cobre o caso.
+
 v2.1.0 — Polimento final (transição mais macia + acabamento):
 - Transição: curva cúbica suave (menos "segura nas pontas" que a
   quintica em fades curtos), tick casado com a taxa da tela, overlay
@@ -49,7 +71,7 @@ v2.0.0 — Fader de transição estilo vMix/OBS:
   oculta --versao.
 """
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "3.0.0"
 
 import os
 import sys
@@ -355,6 +377,11 @@ def create_mpv_player(wid=None, no_audio=False, extra=None, low_latency=False):
         return mpv.MPV(**kw)
     except Exception as e:
         print("[MPV] create:", e)
+        if kw.get("vo") == "libmpv":
+            # Compositor: sem render API não há fallback silencioso
+            # (vo=gpu sem wid abriria janela própria do mpv). Quem
+            # chamou decide voltar ao caminho wid.
+            return None
         kw.pop("vo", None)
         kw.pop("hwdec", None)
         try:
@@ -401,6 +428,29 @@ from PySide6.QtWidgets import (
     QSplitter, QSizePolicy, QMenu, QGraphicsOpacityEffect,
     QTabWidget, QLineEdit, QProgressBar, QColorDialog, QScrollArea, QTextEdit,
 )
+# Compositor permanente (v3.0.0): render API do libmpv + OpenGL.
+# Import protegido: sem esses módulos, o programa segue no caminho
+# antigo (decks por wid + GpuFaderEngine) sem quebrar nada.
+try:
+    from PySide6.QtOpenGLWidgets import QOpenGLWidget
+    from PySide6.QtOpenGL import (
+        QOpenGLShaderProgram, QOpenGLShader, QOpenGLBuffer,
+        QOpenGLVertexArrayObject, QOpenGLFramebufferObject,
+        QOpenGLFramebufferObjectFormat, QOpenGLTexture,
+    )
+    from PySide6.QtGui import QSurfaceFormat
+    COMP_GL_OK = True
+except Exception:
+    QOpenGLWidget = None
+    QOpenGLShaderProgram = None
+    QOpenGLShader = None
+    QOpenGLBuffer = None
+    QOpenGLVertexArrayObject = None
+    QOpenGLFramebufferObject = None
+    QOpenGLFramebufferObjectFormat = None
+    QOpenGLTexture = None
+    QSurfaceFormat = None
+    COMP_GL_OK = False
 try:
     from PySide6.QtMultimedia import (
         QMediaPlayer, QAudioOutput, QMediaDevices, QCamera,
@@ -4626,6 +4676,14 @@ class AspectRatioBox(QWidget):
         self._mode = "video"  # video | still
         self._pixmap = None
         self._on_resized = None
+        # v3.0.0 compositor: widget GL permanente sobre o quadro e
+        # aviso quando o still muda (p/ virar textura do compositor).
+        self._gl_child = None
+        self.on_still_changed = None
+        # gl_mode: quem desenha é o compositor; vídeo/still ficam
+        # ocultos (a superfície de vídeo é janela nativa e pintaria
+        # por cima do widget GL se ficasse visível).
+        self.gl_mode = False
         self._pending_video_geom = None
         self._applied_video_geom = None
         self._resize_timer = QTimer(self)
@@ -4710,6 +4768,15 @@ class AspectRatioBox(QWidget):
             self.still.setGeometry(x, y, cw, ch)
         except Exception:
             pass
+        # Compositor: o widget GL ocupa exatamente o quadro 16:9
+        # (ou 100% no telão) e fica acima de vídeo/still.
+        if self._gl_child is not None:
+            try:
+                self._gl_child.setGeometry(x, y, cw, ch)
+                if self._gl_child.isVisible():
+                    self._gl_child.raise_()
+            except Exception:
+                pass
         self._hide_cover()
         if self._mode == "still" and self._pixmap is not None and not self._pixmap.isNull():
             if self._still_mode == "stretch":
@@ -4735,12 +4802,26 @@ class AspectRatioBox(QWidget):
         else:
             self._commit_video_geometry()
 
+    def _notify_still(self):
+        cb = getattr(self, "on_still_changed", None)
+        if callable(cb):
+            try:
+                cb(self._pixmap if self._mode == "still" else None)
+            except Exception as e:
+                print("[aspect still cb]", e)
+
     def show_video(self):
         self._mode = "video"
         self.still.hide()
-        self.video.show()
-        self.video.raise_()
+        if self.gl_mode:
+            self.video.hide()
+        else:
+            self.video.show()
+            self.video.raise_()
+        if self._gl_child is not None and self._gl_child.isVisible():
+            self._gl_child.raise_()
         self._layout_child(defer_video=False)
+        self._notify_still()
 
     def force_blank(self):
         """Quadro preto imediato (limpar deck). Antes era chamado em
@@ -4757,9 +4838,15 @@ class AspectRatioBox(QWidget):
         self._mode = "still"
         self._pixmap = pixmap
         self.video.hide()
-        self.still.show()
-        self.still.raise_()
+        if self.gl_mode:
+            self.still.hide()
+        else:
+            self.still.show()
+            self.still.raise_()
+        if self._gl_child is not None and self._gl_child.isVisible():
+            self._gl_child.raise_()
         self._layout_child(defer_video=False)
+        self._notify_still()
 
     def clear_still(self):
         self._pixmap = None
@@ -5126,11 +5213,16 @@ class MPVDeck:
       show_first_frame, set_surface, _bind, release
     """
 
-    def __init__(self, surface, name, muted=False, no_audio=False, low_latency=False):
+    def __init__(self, surface, name, muted=False, no_audio=False, low_latency=False,
+                 render_api=False):
         self.surface = surface
         self.name = name
         self.no_audio = bool(no_audio)
         self.low_latency = bool(low_latency)
+        # v3.0.0: deck do compositor permanente — vo=libmpv, sem
+        # janela nativa; quem desenha é o CompositorWidget via
+        # MpvRenderContext. O resto da API é idêntico.
+        self.render_api = bool(render_api)
         self._volume = 100.0
         self._user_muted = bool(muted)
         self._released = False
@@ -5141,13 +5233,14 @@ class MPVDeck:
         self.player = None
         self._last_time_ms = 0
         self._last_len_ms = 0
-        try:
-            if self.surface is not None:
-                self.surface.setAttribute(Qt.WA_NativeWindow, True)
-                _ = self.surface.winId()
-        except Exception:
-            pass
-        self._create_player(force_wid=True)
+        if not self.render_api:
+            try:
+                if self.surface is not None:
+                    self.surface.setAttribute(Qt.WA_NativeWindow, True)
+                    _ = self.surface.winId()
+            except Exception:
+                pass
+        self._create_player(force_wid=not self.render_api)
         self._apply_audio_state()
 
     def _ok(self):
@@ -5177,7 +5270,14 @@ class MPVDeck:
         except Exception:
             pass
         try:
-            self.player = create_mpv_player(wid=wid if wid else None, no_audio=self.no_audio, low_latency=getattr(self, 'low_latency', False))
+            extra = None
+            if getattr(self, "render_api", False):
+                # Compositor: o embedder (nós) apresenta os quadros.
+                # hwdec=auto-safe já vem de _mpv_base_kwargs; o mpv
+                # escolhe interop/copy conforme o contexto GL.
+                extra = {"vo": "libmpv"}
+                wid = 0
+            self.player = create_mpv_player(wid=wid if wid else None, no_audio=self.no_audio, extra=extra, low_latency=getattr(self, 'low_latency', False))
             self._last_wid = wid if wid else None
             if self.surface is not None:
                 w = max(1, int(self.surface.width()))
@@ -5412,6 +5512,8 @@ class MPVDeck:
         if surface is None:
             return
         self.surface = surface
+        if getattr(self, "render_api", False):
+            return  # compositor: superfície é só referência de layout
         try:
             surface.setAttribute(Qt.WA_NativeWindow, True)
             _ = surface.winId()
@@ -5423,6 +5525,8 @@ class MPVDeck:
 
     def _bind(self, force=False):
         """Associa o HWND/XID ao MPV. Evita recriar o player sem necessidade."""
+        if getattr(self, "render_api", False):
+            return  # vo=libmpv: apresentação é do CompositorWidget
         if not self._ok() or self.surface is None:
             return
         try:
@@ -6716,18 +6820,20 @@ def fader_ease(t):
 def fader_weights(mode, p, manual=False):
     """Pesos (saindo, entrando, alpha_ui) para progresso p em 0..1.
 
-    FADE automático: alpha = fader_ease(p) (crossfade real).
-    FADE manual: alpha = p (a mão é a curva, sem atraso).
-    DIP: sai para preto na 1ª metade, entra do preto na 2ª;
-    no meio os dois pesos são 0 (preto de verdade).
+    v3.0.0: alpha LINEAR no tempo, como o Fade do OBS
+    (lerp(a, b, t) em RGB sRGB) e os switchers clássicos. A curva
+    suave (smoothstep) acelera o meio da transição em 1,5x e pode
+    ser percebida como "pulo"; a maciez de verdade vem do pacing
+    regular por vsync, não do easing. Manual: alpha = p (a mão é
+    a curva). DIP: sai para preto na 1ª metade, entra do preto na
+    2ª; no meio os dois pesos são 0 (preto de verdade).
     """
     p = max(0.0, min(1.0, float(p)))
     if str(mode or "FADE").upper() == "DIP":
         if p < 0.5:
-            return (1.0 - fader_ease(p * 2.0), 0.0, p)
-        return (0.0, fader_ease((p - 0.5) * 2.0), p)
-    a = p if manual else fader_ease(p)
-    return (1.0 - a, a, a)
+            return (1.0 - p * 2.0, 0.0, p)
+        return (0.0, (p - 0.5) * 2.0, p)
+    return (1.0 - p, p, p)
 
 
 def fader_letterbox_uv(src_aspect, surf_aspect, stretch=False):
@@ -7912,6 +8018,784 @@ class GpuFaderEngine(QObject):
                 print("[fader failsafe cancel]", e)
 
 
+
+# ============================================================
+# COMPOSITOR PERMANENTE estilo vMix/OBS (v3.0.0)
+# ------------------------------------------------------------
+# Não existe "modo transição": os decks PGM (lado A) e PVW
+# (lado B) renderizam via render API do libmpv (vo=libmpv +
+# MpvRenderContext) para texturas OpenGL, e um shader mistura
+# os dois lados com uniform t a cada vsync — sempre, não só na
+# transição. FADE/DIP é só t indo de 0 a 1 pelo relógio; o
+# fader manual é t seguindo a mão. Ao completar, os decks
+# trocam de papel (sem reload, sem seek, sem overlay).
+# TELÃO desenha a mesma textura composta (contextos GL
+# compartilhados); o monitor PVW desenha a textura do lado B.
+# Stills (imagem/PDF/slide/cronômetro) viram textura e misturam
+# igual a vídeo. Qualquer falha → fallback total p/ v2.1.0.
+# ============================================================
+
+def comp_canvas_size(widget_w, widget_h, dpr=1.0):
+    """Tamanho do canvas 16:9 do compositor (texturas dos lados).
+
+    Acompanha o quadro PGM em pixels físicos, com teto 1920x1080
+    (telão 1080p não perde nada) e piso 640x360 (monitor pequeno
+    não vira borrão se a janela crescer)."""
+    try:
+        w = int(max(1, float(widget_w or 0)) * max(1.0, float(dpr or 1.0)))
+    except Exception:
+        w = 1280
+    w = max(640, min(1920, w))
+    # largura par (codecs/texturas agradecem) e altura 16:9 par
+    w -= w % 2
+    h = int(round(w * 9.0 / 16.0))
+    h -= h % 2
+    return w, max(360, h)
+
+
+class CompositorTransition:
+    """Máquina de estados pura do t do compositor (testável).
+
+    Estados: idle | auto | manual | completing | returning.
+    O relógio é injetado (ms monotônicos) — t nunca vem de
+    contagem de frames, igual ao loop de apresentação do OBS.
+    tick() devolve (t, evento) com evento em
+    None | "completed" | "returned".
+    """
+
+    def __init__(self):
+        self.state = "idle"
+        self.t = 0.0
+        self.mode = "FADE"
+        self._duration_ms = 500.0
+        self._t0 = 0.0        # início da animação atual
+        self._from = 0.0      # t no início da animação
+        self._to = 1.0        # destino da animação
+        self._anim_ms = 500.0
+
+    @property
+    def active(self):
+        return self.state != "idle"
+
+    def _clamp_dur(self, duration_ms):
+        try:
+            return max(50.0, min(5000.0, float(duration_ms or 500)))
+        except Exception:
+            return 500.0
+
+    def start_auto(self, mode, duration_ms, now_ms):
+        self.mode = str(mode or "FADE").upper()
+        self._duration_ms = self._clamp_dur(duration_ms)
+        self._from = self.t
+        self._to = 1.0
+        # duração proporcional ao que falta (pegar no meio não acelera)
+        self._anim_ms = max(30.0, self._duration_ms * (1.0 - self.t))
+        self._t0 = float(now_ms)
+        self.state = "auto"
+
+    def start_manual(self, mode):
+        self.mode = str(mode or "FADE").upper()
+        self.state = "manual"
+
+    def set_manual_t(self, t):
+        if self.state == "manual":
+            self.t = max(0.0, min(1.0, float(t)))
+        return self.t
+
+    def grab_manual(self):
+        """Mão assume no meio do TAKE automático (t congela onde está)."""
+        if self.state in ("auto", "completing", "returning"):
+            self.state = "manual"
+        return self.t
+
+    def release(self, now_ms, duration_ms=None):
+        """Soltou o fader: ≥0,5 completa, <0,5 volta sem cortar."""
+        if self.state != "manual":
+            return self.state
+        dur = self._clamp_dur(duration_ms or self._duration_ms)
+        self._duration_ms = dur
+        if self.t >= 0.5:
+            self._from, self._to = self.t, 1.0
+            self._anim_ms = max(30.0, dur * (1.0 - self.t))
+            self.state = "completing"
+        else:
+            self._from, self._to = self.t, 0.0
+            self._anim_ms = max(30.0, dur * self.t)
+            self.state = "returning"
+        self._t0 = float(now_ms)
+        return self.state
+
+    def finish_now(self):
+        """TAKE/CUT durante a transição: completa já no alvo."""
+        if self.state == "idle":
+            return None
+        self.t = 1.0
+        self.state = "idle"
+        return "completed"
+
+    def cancel(self):
+        """Cancela e volta ao PGM (t=0) sem trocar de papel."""
+        was = self.state
+        self.t = 0.0
+        self.state = "idle"
+        return "returned" if was != "idle" else None
+
+    def reset(self):
+        self.t = 0.0
+        self.state = "idle"
+
+    def tick(self, now_ms):
+        if self.state in ("auto", "completing", "returning"):
+            k = (float(now_ms) - self._t0) / max(1.0, self._anim_ms)
+            if k >= 1.0:
+                self.t = self._to
+                done = self._to >= 1.0
+                self.state = "idle"
+                if done:
+                    return self.t, "completed"
+                self.t = 0.0
+                return self.t, "returned"
+            # alpha LINEAR no tempo (Fade do OBS): t anda uniforme
+            self.t = self._from + (self._to - self._from) * max(0.0, k)
+        return self.t, None
+
+
+_COMP_VERTEX = """
+attribute vec2 pos;
+attribute vec2 uv;
+varying vec2 v_uv;
+void main() {
+    v_uv = uv;
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"""
+
+_COMP_FRAGMENT = """
+#ifdef GL_ES
+precision mediump float;
+#endif
+uniform sampler2D texA;
+uniform sampler2D texB;
+uniform float wA;
+uniform float wB;
+uniform float black;
+uniform vec4 uvA;
+uniform vec4 uvB;
+uniform float flipA;
+uniform float flipB;
+varying vec2 v_uv;
+
+vec4 sample_side(sampler2D tex, vec4 xf, float flip) {
+    vec2 uv = (v_uv - xf.zw) / xf.xy;
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    uv.y = mix(uv.y, 1.0 - uv.y, flip);
+    return texture2D(tex, uv);
+}
+
+void main() {
+    vec3 c = sample_side(texA, uvA, flipA).rgb * wA
+           + sample_side(texB, uvB, flipB).rgb * wB;
+    gl_FragColor = vec4(c * (1.0 - black), 1.0);
+}
+"""
+
+
+class _MixProgram:
+    """Shader de mistura/blit compartilhado pelos widgets GL.
+
+    Um único programa serve p/ misturar A+B (compositor), blitar
+    a textura composta (telão) e mostrar um lado só (monitor PVW):
+    basta zerar o peso do outro lado.
+    """
+
+    def __init__(self):
+        self.program = None
+        self.vao = None
+        self.vbo = None
+        self._loc = {}
+
+    def ensure(self):
+        if self.program is not None and self.program.isLinked():
+            return True
+        prog = QOpenGLShaderProgram()
+        if not prog.addShaderFromSourceCode(QOpenGLShader.Vertex, _COMP_VERTEX):
+            raise RuntimeError("vertex shader: " + prog.log())
+        if not prog.addShaderFromSourceCode(QOpenGLShader.Fragment, _COMP_FRAGMENT):
+            raise RuntimeError("fragment shader: " + prog.log())
+        prog.bindAttributeLocation("pos", 0)
+        prog.bindAttributeLocation("uv", 1)
+        if not prog.link():
+            raise RuntimeError("link shader: " + prog.log())
+        self.program = prog
+        # quad tela cheia: pos xy + uv (v=0 embaixo, padrão GL)
+        import array as _array
+        verts = _array.array("f", [
+            -1.0, -1.0, 0.0, 0.0,
+             1.0, -1.0, 1.0, 0.0,
+            -1.0,  1.0, 0.0, 1.0,
+             1.0,  1.0, 1.0, 1.0,
+        ])
+        self.vao = QOpenGLVertexArrayObject()
+        self.vao.create()
+        self.vao.bind()
+        self.vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
+        self.vbo.create()
+        self.vbo.bind()
+        self.vbo.allocate(verts.tobytes(), len(verts) * 4)
+        prog.bind()
+        prog.enableAttributeArray(0)
+        prog.setAttributeBuffer(0, 0x1406, 0, 2, 16)   # GL_FLOAT
+        prog.enableAttributeArray(1)
+        prog.setAttributeBuffer(1, 0x1406, 8, 2, 16)
+        prog.release()
+        self.vao.release()
+        self._loc = {}
+        return True
+
+    def _u(self, name):
+        loc = self._loc.get(name)
+        if loc is None:
+            loc = self.program.uniformLocation(name)
+            self._loc[name] = loc
+        return loc
+
+    def draw(self, gl, tex_a, tex_b, w_a, w_b, uv_a, uv_b,
+             flip_a, flip_b, black, width, height):
+        """Desenha a mistura no FBO atualmente ligado."""
+        self.ensure()
+        gl.glViewport(0, 0, max(1, int(width)), max(1, int(height)))
+        gl.glDisable(0x0BE2)  # GL_BLEND: mistura é aritmética no shader
+        prog = self.program
+        prog.bind()
+        gl.glActiveTexture(0x84C0)  # GL_TEXTURE0
+        gl.glBindTexture(0x0DE1, int(tex_a or 0))  # GL_TEXTURE_2D
+        gl.glActiveTexture(0x84C1)  # GL_TEXTURE1
+        gl.glBindTexture(0x0DE1, int(tex_b or 0))
+        prog.setUniformValue(self._u("texA"), 0)
+        prog.setUniformValue(self._u("texB"), 1)
+        prog.setUniformValue(self._u("wA"), float(w_a))
+        prog.setUniformValue(self._u("wB"), float(w_b))
+        prog.setUniformValue(self._u("black"), float(black))
+        prog.setUniformValue(self._u("uvA"), float(uv_a[0]), float(uv_a[1]),
+                             float(uv_a[2]), float(uv_a[3]))
+        prog.setUniformValue(self._u("uvB"), float(uv_b[0]), float(uv_b[1]),
+                             float(uv_b[2]), float(uv_b[3]))
+        prog.setUniformValue(self._u("flipA"), float(flip_a))
+        prog.setUniformValue(self._u("flipB"), float(flip_b))
+        self.vao.bind()
+        gl.glDrawArrays(0x0005, 0, 4)  # GL_TRIANGLE_STRIP
+        self.vao.release()
+        gl.glActiveTexture(0x84C1)
+        gl.glBindTexture(0x0DE1, 0)
+        gl.glActiveTexture(0x84C0)
+        gl.glBindTexture(0x0DE1, 0)
+        prog.release()
+
+    def destroy(self):
+        try:
+            if self.vbo is not None:
+                self.vbo.destroy()
+        except Exception:
+            pass
+        try:
+            if self.vao is not None:
+                self.vao.destroy()
+        except Exception:
+            pass
+        self.program = None
+        self.vao = None
+        self.vbo = None
+        self._loc = {}
+
+
+if COMP_GL_OK:
+    class CompositorWidget(QOpenGLWidget):
+        """Program permanente: renderiza PGM+PVW (libmpv) e mistura.
+
+        Ocupa a área do PGM. paintGL a cada vsync enquanto há
+        vídeo tocando ou transição; parado, só redesenha quando o
+        mpv avisa quadro novo (update_cb) ou o Studio pede.
+        """
+
+        progress = Signal(float)
+        finished = Signal(bool)
+        failed = Signal(str)
+        presented = Signal()
+        _mpv_frame = Signal()
+
+        def __init__(self, studio, parent=None):
+            super().__init__(parent)
+            self.studio = studio
+            self.setMinimumSize(320, 180)
+            self.transition = CompositorTransition()
+            self.black = 0.0
+            self._decks = {"a": None, "b": None}
+            self._stills = {"a": None, "b": None}       # (QImage, aspecto, stretch)
+            self._still_pending = {"a": None, "b": None}
+            self._still_tex = {"a": None, "b": None}
+            self._render_ctx = {}   # id(deck) -> MpvRenderContext
+            self._ctx_decks = {}    # id(deck) -> deck (mantém referência)
+            self._proc_fn = None
+            self._mix = _MixProgram()
+            self._fbo = {"a": None, "b": None, "mix": None}
+            self._canvas = (1280, 720)
+            self._pending_canvas = None
+            self._force_render = {"a": True, "b": True}
+            self._gl_ready = False
+            self._failed = False
+            self._continuous = False
+            self._last_t = -1.0
+            self._clock = QElapsedTimer()
+            self._clock.start()
+            # instrumentação estilo Render Time do vMix
+            self.stats = {"render_ms": 0.0, "presented": 0,
+                          "missed": 0, "canvas": self._canvas}
+            self._last_swap_ms = 0.0
+            self._mpv_frame.connect(self._on_mpv_frame, Qt.QueuedConnection)
+            self.frameSwapped.connect(self._on_frame_swapped)
+
+        # ---------- API p/ o Studio ----------
+        def attach_decks(self, pgm_deck, pvw_deck):
+            self._decks = {"a": pgm_deck, "b": pvw_deck}
+            if self._gl_ready:
+                self.makeCurrent()
+                try:
+                    self._ensure_render_contexts()
+                except Exception as e:
+                    self._fail(f"render context: {e}")
+                finally:
+                    self.doneCurrent()
+            self.request_present()
+
+        def swap_sides(self):
+            """Troca de papéis ao completar: decks e stills trocam
+            de lado; os render contexts seguem os decks."""
+            self._decks["a"], self._decks["b"] = self._decks["b"], self._decks["a"]
+            self._stills["a"], self._stills["b"] = self._stills["b"], self._stills["a"]
+            self._still_pending["a"], self._still_pending["b"] = (
+                self._still_pending["b"], self._still_pending["a"])
+            self._still_tex["a"], self._still_tex["b"] = (
+                self._still_tex["b"], self._still_tex["a"])
+            self._force_render = {"a": True, "b": True}
+            self.transition.reset()
+            self._last_t = 0.0
+            self.request_present()
+
+        def set_still(self, side, qimage, aspect=None, stretch=False):
+            if qimage is None or qimage.isNull():
+                self._stills[side] = None
+                self._still_pending[side] = None
+            else:
+                img = qimage.convertToFormat(QImage.Format_RGBA8888)
+                asp = aspect or (img.width() / max(1, img.height()))
+                self._stills[side] = (img, float(asp), bool(stretch))
+                self._still_pending[side] = self._stills[side]
+            self.request_present()
+
+        def clear_still(self, side):
+            self.set_still(side, None)
+
+        def has_still(self, side):
+            return self._stills.get(side) is not None
+
+        def set_black(self, level):
+            self.black = max(0.0, min(1.0, float(level)))
+            self.request_present()
+
+        def set_continuous(self, on):
+            self._continuous = bool(on)
+            if on:
+                self.request_present()
+
+        def request_present(self):
+            if self.isVisible() and not self._failed:
+                self.update()
+
+        # ---------- transição ----------
+        def _now_ms(self):
+            return float(self._clock.elapsed())
+
+        def start_auto(self, mode, duration_ms):
+            self.transition.start_auto(mode, duration_ms, self._now_ms())
+            self.request_present()
+
+        def start_manual(self, mode):
+            self.transition.start_manual(mode)
+            self.request_present()
+
+        def set_manual_t(self, t):
+            self.transition.set_manual_t(t)
+            self._emit_progress(self.transition.t)
+            self.request_present()
+
+        def grab_manual(self):
+            self.transition.grab_manual()
+            self.request_present()
+
+        def release_manual(self, duration_ms):
+            self.transition.release(self._now_ms(), duration_ms)
+            self.request_present()
+
+        def finish_now(self):
+            ev = self.transition.finish_now()
+            if ev == "completed":
+                self._emit_progress(1.0)
+                QTimer.singleShot(0, lambda: self.finished.emit(True))
+            self.request_present()
+
+        def cancel_transition(self):
+            ev = self.transition.cancel()
+            self._emit_progress(0.0)
+            if ev == "returned":
+                QTimer.singleShot(0, lambda: self.finished.emit(False))
+            self.request_present()
+
+        def _emit_progress(self, t):
+            if abs(t - self._last_t) >= 0.001 or t in (0.0, 1.0):
+                self._last_t = t
+                self.progress.emit(float(t))
+
+        # ---------- texturas p/ PVW/TELÃO ----------
+        def mix_texture(self):
+            fbo = self._fbo.get("mix")
+            return int(fbo.texture()) if fbo is not None else 0
+
+        def side_texture(self, side):
+            if self._stills.get(side) is not None:
+                tex = self._still_tex.get(side)
+                return int(tex.textureId()) if tex is not None else 0
+            fbo = self._fbo.get(side)
+            return int(fbo.texture()) if fbo is not None else 0
+
+        def side_uv(self, side):
+            """(uv_transform, flip) do lado, p/ desenhar fora daqui."""
+            still = self._stills.get(side)
+            if still is not None:
+                _img, asp, stretch = still
+                return fader_letterbox_uv(asp, 16.0 / 9.0, stretch), 1.0
+            return (1.0, 1.0, 0.0, 0.0), 0.0
+
+        # ---------- GL ----------
+        def initializeGL(self):
+            try:
+                ctx = self.context()
+                if ctx is None or not ctx.isValid():
+                    raise RuntimeError("contexto OpenGL inválido")
+                try:
+                    ctx.aboutToBeDestroyed.connect(self._on_context_destroyed)
+                except Exception:
+                    pass
+                self._mix.ensure()
+                self._make_fbos(self._canvas)
+                self._ensure_render_contexts()
+                self._gl_ready = True
+                self._failed = False
+                self._force_render = {"a": True, "b": True}
+                try:
+                    gl = ctx.functions()
+                    ver = gl.glGetString(0x1F02)   # GL_VERSION
+                    ren = gl.glGetString(0x1F01)   # GL_RENDERER
+                    print(f"[compositor] GL {ver} · {ren} · "
+                          f"canvas {self._canvas[0]}x{self._canvas[1]}")
+                except Exception:
+                    print("[compositor] GL pronto")
+            except Exception as e:
+                self._fail(f"initializeGL: {e}")
+
+        def resizeGL(self, w, h):
+            try:
+                dpr = float(self.devicePixelRatioF() or 1.0)
+            except Exception:
+                dpr = 1.0
+            size = comp_canvas_size(w, h, dpr)
+            if abs(size[0] - self._canvas[0]) >= 64:
+                self._pending_canvas = size
+
+        def _make_fbos(self, size):
+            fmt = QOpenGLFramebufferObjectFormat()
+            fmt.setInternalTextureFormat(0x8058)  # GL_RGBA8
+            fmt.setAttachment(QOpenGLFramebufferObject.NoAttachment)
+            fmt.setTextureTarget(0x0DE1)          # GL_TEXTURE_2D
+            for key in ("a", "b", "mix"):
+                old = self._fbo.get(key)
+                self._fbo[key] = QOpenGLFramebufferObject(size[0], size[1], fmt)
+                if old is not None:
+                    del old
+            self._canvas = size
+            self.stats["canvas"] = size
+            self._force_render = {"a": True, "b": True}
+
+        def _ensure_render_contexts(self):
+            for side in ("a", "b"):
+                deck = self._decks.get(side)
+                if deck is None or getattr(deck, "player", None) is None:
+                    continue
+                if id(deck) in self._render_ctx:
+                    continue
+                self._create_render_ctx(deck)
+
+        def _create_render_ctx(self, deck):
+            if not MPV_OK or mpv is None:
+                raise RuntimeError("libmpv indisponível")
+            glctx = self.context()
+
+            def _get_proc_address(_ctx, name):
+                try:
+                    if isinstance(name, bytes):
+                        name = name.decode("utf-8", "ignore")
+                    addr = glctx.getProcAddress(name)
+                    return int(addr or 0)
+                except Exception:
+                    return 0
+
+            self._proc_fn = _get_proc_address
+            ctx = mpv.MpvRenderContext(
+                deck.player, "opengl",
+                opengl_init_params={"get_proc_address": _get_proc_address},
+            )
+            # Callback vem de thread do mpv: só emite sinal queued.
+            ctx.update_cb = lambda: self._mpv_frame.emit()
+            self._render_ctx[id(deck)] = ctx
+            self._ctx_decks[id(deck)] = deck
+            print(f"[compositor] render context criado ({deck.name})")
+
+        def _free_render_contexts(self):
+            for deck_id, ctx in list(self._render_ctx.items()):
+                try:
+                    ctx.update_cb = None
+                except Exception:
+                    pass
+                try:
+                    ctx.free()
+                except Exception as e:
+                    print("[compositor] free render ctx:", e)
+            self._render_ctx = {}
+            self._ctx_decks = {}
+
+        def _on_context_destroyed(self):
+            # Contexto Qt morrendo: libera os render contexts do mpv
+            # com ele ainda corrente; FBOs/texturas morrem junto.
+            try:
+                self.makeCurrent()
+                self._free_render_contexts()
+                self._mix.destroy()
+                self.doneCurrent()
+            except Exception as e:
+                print("[compositor] context destroyed:", e)
+            self._fbo = {"a": None, "b": None, "mix": None}
+            self._still_tex = {"a": None, "b": None}
+            self._still_pending = dict(self._stills)
+            self._gl_ready = False
+
+        def shutdown(self):
+            try:
+                if self.context() is not None and self.context().isValid():
+                    self.makeCurrent()
+                    self._free_render_contexts()
+                    self._mix.destroy()
+                    for side in ("a", "b"):
+                        tex = self._still_tex.get(side)
+                        if tex is not None:
+                            tex.destroy()
+                    self.doneCurrent()
+            except Exception as e:
+                print("[compositor] shutdown:", e)
+            self._gl_ready = False
+
+        def _fail(self, msg):
+            if self._failed:
+                return
+            self._failed = True
+            self._gl_ready = False
+            print("[compositor] FALHA:", msg)
+            QTimer.singleShot(0, lambda m=str(msg): self.failed.emit(m))
+
+        def _on_mpv_frame(self):
+            self.request_present()
+
+        def _on_frame_swapped(self):
+            now = float(self._clock.elapsed())
+            if self._last_swap_ms:
+                interval = now - self._last_swap_ms
+                # swap perdido: intervalo >> 1 frame da tela (60 Hz)
+                if interval > 28.0 and (self._continuous or self.transition.active):
+                    self.stats["missed"] += 1
+            self._last_swap_ms = now
+            for ctx in list(self._render_ctx.values()):
+                try:
+                    ctx.report_swap()
+                except Exception:
+                    pass
+            if self._continuous or self.transition.active:
+                self.update()
+
+        def _upload_still(self, side):
+            pending = self._still_pending.get(side)
+            if pending is None:
+                return
+            self._still_pending[side] = None
+            img = pending[0]
+            old = self._still_tex.get(side)
+            tex = QOpenGLTexture(img)
+            tex.setMinificationFilter(QOpenGLTexture.Linear)
+            tex.setMagnificationFilter(QOpenGLTexture.Linear)
+            tex.setWrapMode(QOpenGLTexture.ClampToEdge)
+            self._still_tex[side] = tex
+            if old is not None:
+                old.destroy()
+
+        def _render_side(self, side):
+            """Renderiza o deck do lado p/ seu FBO se há quadro novo."""
+            deck = self._decks.get(side)
+            if deck is None or getattr(deck, "player", None) is None:
+                return
+            ctx = self._render_ctx.get(id(deck))
+            if ctx is None:
+                self._create_render_ctx(deck)
+                ctx = self._render_ctx.get(id(deck))
+                if ctx is None:
+                    return
+            fbo = self._fbo.get(side)
+            if fbo is None:
+                return
+            try:
+                has_frame = bool(ctx.update())
+            except Exception:
+                has_frame = True
+            if not has_frame and not self._force_render.get(side):
+                return
+            self._force_render[side] = False
+            ctx.render(
+                opengl_fbo={
+                    "fbo": int(fbo.handle()),
+                    "w": int(self._canvas[0]),
+                    "h": int(self._canvas[1]),
+                    "internal_format": 0x8058,  # GL_RGBA8
+                },
+                flip_y=True,
+                block_for_target_time=False,
+            )
+
+        def paintGL(self):
+            if self._failed:
+                return
+            t_start = time.perf_counter()
+            try:
+                self._paint()
+            except Exception as e:
+                self._fail(f"paintGL: {e}")
+                return
+            ms = (time.perf_counter() - t_start) * 1000.0
+            prev = float(self.stats.get("render_ms") or 0.0)
+            self.stats["render_ms"] = ms if prev <= 0 else prev * 0.9 + ms * 0.1
+            self.stats["presented"] = int(self.stats.get("presented") or 0) + 1
+            self.presented.emit()
+
+        def _paint(self):
+            gl = self.context().functions()
+            if self._pending_canvas is not None:
+                self._make_fbos(self._pending_canvas)
+                self._pending_canvas = None
+                # stills precisam re-upload? Não: textura é própria.
+            # t do relógio/fader — nunca de contagem de frames
+            t, event = self.transition.tick(self._now_ms())
+            self._emit_progress(t)
+            if event == "completed":
+                QTimer.singleShot(0, lambda: self.finished.emit(True))
+            elif event == "returned":
+                QTimer.singleShot(0, lambda: self.finished.emit(False))
+            for side in ("a", "b"):
+                self._upload_still(side)
+                if self._stills.get(side) is None:
+                    self._render_side(side)
+            w_a, w_b, _alpha = fader_weights(self.transition.mode, t)
+            uv_a, flip_a = self.side_uv("a")
+            uv_b, flip_b = self.side_uv("b")
+            # mistura p/ a textura composta (telão desenha esta)
+            mix_fbo = self._fbo.get("mix")
+            if mix_fbo is not None:
+                mix_fbo.bind()
+                self._mix.draw(
+                    gl, self.side_texture("a"), self.side_texture("b"),
+                    w_a, w_b, uv_a, uv_b, flip_a, flip_b, self.black,
+                    self._canvas[0], self._canvas[1],
+                )
+                mix_fbo.release()
+            # apresenta a composta no widget do PGM
+            dpr = float(self.devicePixelRatioF() or 1.0)
+            vw = max(1, int(self.width() * dpr))
+            vh = max(1, int(self.height() * dpr))
+            self._mix.draw(
+                gl, self.mix_texture(), 0, 1.0, 0.0,
+                (1.0, 1.0, 0.0, 0.0), (1.0, 1.0, 0.0, 0.0),
+                0.0, 0.0, 0.0, vw, vh,
+            )
+
+    class CompTextureWidget(QOpenGLWidget):
+        """Desenha uma textura do compositor (mix no telão, lado B
+        no monitor PVW) com contextos compartilhados."""
+
+        def __init__(self, compositor, source, parent=None):
+            super().__init__(parent)
+            self._comp = compositor
+            self._source = source  # "mix" | "b"
+            self.stretch = False
+            self._mix = _MixProgram()
+            self.setMinimumSize(160, 90)
+            try:
+                compositor.presented.connect(
+                    self._on_presented, Qt.QueuedConnection)
+            except Exception:
+                pass
+
+        def _on_presented(self):
+            if self.isVisible():
+                self.update()
+
+        def initializeGL(self):
+            try:
+                self._mix.ensure()
+            except Exception as e:
+                print("[compositor] textura initializeGL:", e)
+
+        def paintGL(self):
+            try:
+                gl = self.context().functions()
+                dpr = float(self.devicePixelRatioF() or 1.0)
+                vw = max(1, int(self.width() * dpr))
+                vh = max(1, int(self.height() * dpr))
+                if self._source == "mix":
+                    tex = self._comp.mix_texture()
+                    uv, flip = (1.0, 1.0, 0.0, 0.0), 0.0
+                    # canvas é 16:9: fit na tela ou stretch (formato)
+                    uv = fader_letterbox_uv(16.0 / 9.0, vw / max(1, vh),
+                                            self.stretch)
+                else:
+                    tex = self._comp.side_texture("b")
+                    uv, flip = self._comp.side_uv("b")
+                if not tex:
+                    gl.glViewport(0, 0, vw, vh)
+                    gl.glClearColor(0.0, 0.0, 0.0, 1.0)
+                    gl.glClear(0x4000)  # GL_COLOR_BUFFER_BIT
+                    return
+                self._mix.draw(gl, tex, 0, 1.0, 0.0, uv,
+                               (1.0, 1.0, 0.0, 0.0), flip, 0.0, 0.0,
+                               vw, vh)
+            except Exception as e:
+                print("[compositor] textura paintGL:", e)
+
+        def shutdown(self):
+            try:
+                if self.context() is not None and self.context().isValid():
+                    self.makeCurrent()
+                    self._mix.destroy()
+                    self.doneCurrent()
+            except Exception:
+                pass
+
+
 class StudioWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -8006,19 +8890,55 @@ class StudioWindow(QMainWindow):
         self._import_total = 0
         self._import_errors = 0
 
+        # --- Compositor permanente v3.0.0 (decisão antes da UI) ---
+        self._comp_widget = None
+        self._pvw_gl = None
+        self._telao_gl = None
+        self._comp_active = False
+        self._comp_transition = False
+        self._comp_hwdec_logged = set()
+        self._comp_stats_last = 0.0
+        self._comp_enabled = self._comp_decide_enabled()
+        if self._comp_enabled:
+            print("[compositor] ativado (render API libmpv)")
+        else:
+            print("[compositor] desligado — caminho clássico v2.1.0")
+
         self.build_ui()
 
         # PVW: tem áudio, inicia mudo (usuário pode desmutar). TELÃO: sem áudio.
+        _ra = bool(self._comp_enabled)
         try:
-            self.pvw = MPVDeck(self.pvw_surface, "PVW", muted=True, no_audio=False)
+            self.pvw = MPVDeck(self.pvw_surface, "PVW", muted=True, no_audio=False, render_api=_ra)
         except Exception as e:
             print("[deck pvw]", e)
             self.pvw = None
         try:
-            self.pgm = MPVDeck(self.pgm_surface, "PGM", muted=False, no_audio=False)
+            self.pgm = MPVDeck(self.pgm_surface, "PGM", muted=False, no_audio=False, render_api=_ra)
         except Exception as e:
             print("[deck pgm]", e)
             self.pgm = None
+        if _ra and (self.pgm is None or self.pvw is None
+                    or getattr(self.pgm, "player", None) is None
+                    or getattr(self.pvw, "player", None) is None):
+            # vo=libmpv recusado: recria os decks no caminho wid.
+            print("[compositor] decks render API indisponíveis — fallback wid")
+            self._comp_enabled = False
+            for _attr, _surf, _name, _muted in (
+                    ("pvw", self.pvw_surface, "PVW", True),
+                    ("pgm", self.pgm_surface, "PGM", False)):
+                try:
+                    _old = getattr(self, _attr)
+                    if _old is not None:
+                        _old.release()
+                except Exception:
+                    pass
+                try:
+                    setattr(self, _attr,
+                            MPVDeck(_surf, _name, muted=_muted, no_audio=False))
+                except Exception as e:
+                    print(f"[deck {_attr} fallback]", e)
+                    setattr(self, _attr, None)
         self._pvw_pfl = False  # PFL só PVW — isolado de PGM/TELÃO
         self._media_formats = {}  # path → formato (cada página PDF/PPT inclusa)
         try:
@@ -8047,6 +8967,13 @@ class StudioWindow(QMainWindow):
             self.output_window._on_geometry_change = self._on_telao_geometry_change
         except Exception:
             pass
+
+        if self._comp_enabled:
+            try:
+                self._comp_setup()
+            except Exception as e:
+                print("[compositor] setup falhou — fallback:", e)
+                self._comp_fallback(f"setup: {e}")
 
         self._connect()
         self._shortcuts()
@@ -8136,6 +9063,13 @@ class StudioWindow(QMainWindow):
                     data[key] = int(w.value())
             except Exception as e:
                 print(f"[config operador ler {key}]", e)
+        # preserva a chave interna do compositor (não é widget)
+        try:
+            op = (load_vmilk_config() or {}).get("operador") or {}
+            if isinstance(op, dict) and "compositor" in op:
+                data["compositor"] = op["compositor"]
+        except Exception:
+            pass
         return data
 
     def _save_operator_settings(self):
@@ -12071,6 +13005,11 @@ class StudioWindow(QMainWindow):
                 deck = MPVDeck(win.surface, f"TELÃO {idx + 1}", muted=True,
                                no_audio=True, low_latency=True)
                 extras[idx] = (win, deck)
+                if getattr(self, "_comp_active", False) and self._comp_widget is not None:
+                    gl = CompTextureWidget(self._comp_widget, "mix", win.aspect)
+                    win.aspect._gl_child = gl
+                    win.aspect.gl_mode = True
+                    gl.show()
             else:
                 win, deck = pack
             win.move_to_screen(int(idx), fullscreen=True)
@@ -12115,6 +13054,8 @@ class StudioWindow(QMainWindow):
 
     def _mirror_pgm_to_all_telao_extras(self, path=None):
         """Espelha o conteúdo do PGM nos telões extras (vídeo ou still)."""
+        if self._comp_covers_pgm():
+            return  # v3.0.0: extras desenham a textura composta
         extras = getattr(self, "_telao_extras", None) or {}
         if not extras:
             return
@@ -12496,6 +13437,13 @@ class StudioWindow(QMainWindow):
                 self._apply_telao_format()
         except Exception as e:
             log_rate_limited("StudioWindow.apply_telao_aspect", e)
+        try:
+            if getattr(self, "_telao_gl", None) is not None:
+                fmt = str(self.aspect_combo.currentData() or "fit")
+                self._telao_gl.stretch = (fmt == "stretch")
+                self._telao_gl.update()
+        except Exception:
+            pass
         try:
             return str(self.aspect_combo.currentData() or "fit")
         except Exception:
@@ -14526,6 +15474,9 @@ class StudioWindow(QMainWindow):
         # Recupera transição zumbi cancelando de verdade (overlay/volume),
         # não só baixando a flag como antes.
         try:
+            if getattr(self, "_comp_transition", False):
+                self._comp_widget.finish_now()
+                return
             if getattr(self, "transition_running", False):
                 eng = getattr(self, "_gpu_fader", None)
                 if eng is not None and eng.active:
@@ -14567,6 +15518,10 @@ class StudioWindow(QMainWindow):
             incoming = self.pvw_path
             transition = self.transition_combo.currentText()
             if transition == "CUT" or not prev_pgm:
+                if self._comp_eligible(media_kind(incoming)):
+                    # troca de papéis instantânea (prev já fica no PVW)
+                    self._comp_cut_swap(incoming)
+                    return
                 # CUT da coluna ou 1º take sem PGM → sempre seco
                 self._do_cut(incoming)
                 if prev_pgm and prev_pgm != incoming:
@@ -14648,6 +15603,9 @@ class StudioWindow(QMainWindow):
         # Recupera transição zumbi cancelando de verdade (overlay/volume),
         # não só baixando a flag como antes.
         try:
+            if getattr(self, "_comp_transition", False):
+                self._comp_widget.finish_now()
+                return
             if getattr(self, "transition_running", False):
                 eng = getattr(self, "_gpu_fader", None)
                 if eng is not None and eng.active:
@@ -14687,6 +15645,9 @@ class StudioWindow(QMainWindow):
                 return
             prev_pgm = getattr(self, "pgm_path", None)
             incoming = self.pvw_path
+            if self._comp_eligible(media_kind(incoming)):
+                self._comp_cut_swap(incoming)
+                return
             self._do_cut(incoming)
             if prev_pgm and prev_pgm != incoming and not getattr(self, "modo_ppt", False):
                 try:
@@ -14789,6 +15750,8 @@ class StudioWindow(QMainWindow):
         snap = getattr(self, "_ftb_snapshot", None) or {}
         path = snap.get("path")
         self._ftb_black_active = False
+        if getattr(self, "_comp_active", False) and self._comp_widget is not None:
+            self._comp_widget.set_black(0.0)
         try:
             self.trans_state.setText("")
         except Exception:
@@ -14850,6 +15813,8 @@ class StudioWindow(QMainWindow):
             self.ftb_timer.stop()
             return
         progress = self.ftb_current_step / max(1, self.ftb_steps)
+        if getattr(self, "_comp_active", False) and self._comp_widget is not None:
+            self._comp_widget.set_black(progress)
         vol = int(self.ftb_start_vol * (1.0 - progress))
         try:
             self.pgm.set_volume(max(0, vol))
@@ -14908,6 +15873,8 @@ class StudioWindow(QMainWindow):
                 pass
             self.ftb_running = False
             self.ftb_timer.stop()
+            if getattr(self, "_comp_active", False) and self._comp_widget is not None:
+                self._comp_widget.set_black(0.0)
             self._ftb_black_active = True
             self.trans_state.setText("BLACK — FTB p/ restaurar")
             self.set_live_status("OFFLINE")
@@ -14941,6 +15908,12 @@ class StudioWindow(QMainWindow):
 
     def _push_pgm_to_telao_clean(self, path=None):
         """ISOLADO — única rota de conteúdo PGM→TELÃO (PgmTelaoMotor). Não misturar com UI FS."""
+        if self._comp_covers_pgm():
+            # v3.0.0: o telão desenha a textura composta; nada a empurrar.
+            self._comp_telao_gl_visible(True)
+            return True
+        if getattr(self, "_comp_active", False):
+            self._comp_telao_gl_visible(False)
         if not self._telao_is_open():
             return False
         # Motor único (teste): não carrega 2º MPV — só rebind do mesmo player
@@ -14974,6 +15947,11 @@ class StudioWindow(QMainWindow):
         """Espelha o PGM no TELÃO somente se Fullscreen já estiver aberto.
         Nunca abre a janela sozinho. Alinha tempo/rate com o PGM.
         """
+        if self._comp_covers_pgm():
+            self._comp_telao_gl_visible(True)
+            return True
+        if getattr(self, "_comp_active", False):
+            self._comp_telao_gl_visible(False)
         if not self._telao_is_open():
             return False
         path = path or getattr(self, "pgm_path", None)
@@ -15059,6 +16037,8 @@ class StudioWindow(QMainWindow):
 
     def _start_pgm_telao_clock_sync(self):
         """BLINDADO — relógio 120 ms; rate only (seek só na entrada)."""
+        if self._comp_covers_pgm():
+            return  # v3.0.0: telão desenha a mesma textura do PGM
         if not hasattr(self, "_pgm_telao_sync_timer"):
             self._pgm_telao_sync_timer = QTimer(self)
             self._pgm_telao_sync_timer.timeout.connect(self._tick_pgm_telao_sync)
@@ -15621,6 +16601,408 @@ class StudioWindow(QMainWindow):
     # ============================================================
     # FADER GPU (v2.0.0) — adaptador Studio <-> GpuFaderEngine
     # ============================================================
+    # ========================================================
+    # COMPOSITOR PERMANENTE v3.0.0 (render API libmpv)
+    # ========================================================
+    def _comp_decide_enabled(self):
+        """Liga/desliga o compositor. Padrão: ligado.
+
+        Desliga com: --sem-compositor, AMP_COMPOSITOR=0, ou
+        "compositor": false dentro de "operador" no config.json.
+        Sem libmpv ou sem módulos OpenGL, nem tenta.
+        """
+        try:
+            if "--sem-compositor" in sys.argv[1:]:
+                return False
+            if str(os.environ.get("AMP_COMPOSITOR", "")).strip() == "0":
+                return False
+            if not MPV_OK or not COMP_GL_OK:
+                return False
+            cfg = load_vmilk_config()
+            op = cfg.get("operador") if isinstance(cfg, dict) else None
+            if isinstance(op, dict) and op.get("compositor") is False:
+                return False
+            return True
+        except Exception as e:
+            print("[compositor] decisão:", e)
+            return False
+
+    def _comp_setup(self):
+        """Cria os widgets GL (PGM composto, PVW, TELÃO) e liga tudo."""
+        comp = CompositorWidget(self, self.pgm_aspect)
+        self._comp_widget = comp
+        self.pgm_aspect._gl_child = comp
+        self.pgm_aspect.gl_mode = True
+        comp.show()
+        pvw_gl = CompTextureWidget(comp, "b", self.pvw_aspect)
+        self._pvw_gl = pvw_gl
+        self.pvw_aspect._gl_child = pvw_gl
+        self.pvw_aspect.gl_mode = True
+        pvw_gl.show()
+        telao_gl = CompTextureWidget(comp, "mix", self.output_window.aspect)
+        self._telao_gl = telao_gl
+        self.output_window.aspect._gl_child = telao_gl
+        self.output_window.aspect.gl_mode = True
+        telao_gl.show()
+        # stills dos decks viram textura do compositor (lado A=PGM,
+        # B=PVW). O telão não tem still próprio: mostra a mistura.
+        self.pgm_aspect.on_still_changed = (
+            lambda pix: self._comp_on_still("a", pix))
+        self.pvw_aspect.on_still_changed = (
+            lambda pix: self._comp_on_still("b", pix))
+        comp.progress.connect(self._comp_on_progress)
+        comp.finished.connect(self._comp_on_finished)
+        comp.failed.connect(self._comp_fallback)
+        comp.attach_decks(self.pgm, self.pvw)
+        self._comp_active = True
+        for aspect in (self.pgm_aspect, self.pvw_aspect,
+                       self.output_window.aspect):
+            try:
+                aspect._layout_child(defer_video=False)
+            except Exception:
+                pass
+        # Watchdog: se o GL não inicializar (driver/contexto), volta
+        # ao caminho clássico sozinho, sem travar a abertura.
+        QTimer.singleShot(3000, self._comp_watchdog)
+        print("[compositor] widgets GL criados; aguardando contexto")
+
+    def _comp_watchdog(self):
+        comp = getattr(self, "_comp_widget", None)
+        if not self._comp_active or comp is None:
+            return
+        if not comp._gl_ready and not comp._failed:
+            self._comp_fallback("contexto OpenGL não inicializou")
+
+    def _comp_on_still(self, side, pixmap):
+        comp = getattr(self, "_comp_widget", None)
+        if comp is None or not self._comp_active:
+            return
+        try:
+            if pixmap is None or pixmap.isNull():
+                comp.clear_still(side)
+            else:
+                # stretch só quando o formato do deck pede deformar;
+                # o pixmap já vem formatado p/ 16:9/4:3 nesses modos.
+                comp.set_still(side, pixmap.toImage())
+        except Exception as e:
+            print("[compositor] still:", e)
+
+    def _comp_fallback(self, reason=""):
+        """Fallback total: volta ao comportamento da v2.1.0.
+
+        Esconde os widgets GL, recria PGM/PVW como decks wid e
+        recarrega a mídia atual nos tempos atuais. Idempotente.
+        """
+        if not getattr(self, "_comp_active", False) and \
+                getattr(self, "_comp_widget", None) is None:
+            return
+        print(f"[compositor] FALLBACK p/ caminho clássico: {reason}")
+        self._comp_active = False
+        self._comp_enabled = False
+        self._comp_transition = False
+        comp = getattr(self, "_comp_widget", None)
+        # estado atual p/ recarregar igual
+        pgm_path, pgm_kind = self.pgm_path, self.pgm_kind
+        pvw_path = self.pvw_path
+        pgm_ms = 0
+        try:
+            if self.pgm is not None:
+                pgm_ms = int(self.pgm.time() or 0)
+        except Exception:
+            pass
+        try:
+            if comp is not None:
+                comp.cancel_transition()
+                comp.shutdown()
+                comp.hide()
+        except Exception:
+            pass
+        for gl in (getattr(self, "_pvw_gl", None),
+                   getattr(self, "_telao_gl", None)):
+            try:
+                if gl is not None:
+                    gl.shutdown()
+                    gl.hide()
+            except Exception:
+                pass
+        self._comp_widget = None
+        self._pvw_gl = None
+        self._telao_gl = None
+        for aspect in (self.pgm_aspect, self.pvw_aspect,
+                       self.output_window.aspect):
+            try:
+                aspect._gl_child = None
+                aspect.gl_mode = False
+                aspect.on_still_changed = None
+            except Exception:
+                pass
+        # recria decks wid
+        for attr, surf, name, muted in (
+                ("pvw", self.pvw_surface, "PVW", True),
+                ("pgm", self.pgm_surface, "PGM", False)):
+            try:
+                old = getattr(self, attr)
+                if old is not None:
+                    old.release()
+            except Exception:
+                pass
+            try:
+                setattr(self, attr,
+                        MPVDeck(surf, name, muted=muted, no_audio=False))
+            except Exception as e:
+                print(f"[compositor fallback deck {attr}]", e)
+                setattr(self, attr, None)
+        try:
+            if self.pvw is not None:
+                self.pvw_aspect._on_resized = self.pvw._bind
+            if self.pgm is not None:
+                self.pgm_aspect._on_resized = self.pgm._bind
+        except Exception:
+            pass
+        # recarrega o que estava no ar / no preview
+        try:
+            if pvw_path:
+                self.load_pvw(pvw_path)
+            else:
+                self.pvw_aspect.force_blank()
+        except Exception as e:
+            print("[compositor fallback pvw]", e)
+        try:
+            if pgm_path and pgm_kind not in (None,):
+                self._do_cut_impl(pgm_path)
+                if pgm_kind == "video" and pgm_ms > 0 and self.pgm is not None:
+                    QTimer.singleShot(
+                        250, lambda ms=pgm_ms: self.pgm and self.pgm.set_time(ms))
+            else:
+                self.pgm_aspect.force_blank()
+        except Exception as e:
+            print("[compositor fallback pgm]", e)
+        try:
+            self.statusBar().showMessage(
+                "Compositor desligado (fallback) — modo clássico ativo", 6000)
+        except Exception:
+            pass
+
+    def _comp_eligible(self, target_kind):
+        """A transição pode ir pelo compositor?"""
+        if not getattr(self, "_comp_active", False):
+            return False
+        comp = getattr(self, "_comp_widget", None)
+        if comp is None or comp._failed:
+            return False
+        ok = (None, "video", "image", "pdf", "slide")
+        return self.pgm_kind in ok and target_kind in ok
+
+    def _comp_covers_pgm(self):
+        """O telão já mostra a mistura? (PGM é mídia do compositor)"""
+        return bool(getattr(self, "_comp_active", False)) and \
+            self.pgm_kind in (None, "video", "image", "pdf", "slide")
+
+    def _comp_telao_gl_visible(self, visible):
+        """Câmera/cronômetro no PGM: telão volta p/ o deck clássico."""
+        for gl in (getattr(self, "_telao_gl", None),):
+            try:
+                if gl is not None:
+                    gl.setVisible(bool(visible))
+            except Exception:
+                pass
+        try:
+            self.output_window.aspect.gl_mode = bool(visible)
+            if not visible:
+                # mostra o que o deck do telão tem (vídeo ou still)
+                if self.output_window.aspect._mode == "still":
+                    self.output_window.aspect.still.show()
+                else:
+                    self.output_window.aspect.video.show()
+            else:
+                self.output_window.aspect.video.hide()
+                self.output_window.aspect.still.hide()
+                self.output_window.aspect._layout_child(defer_video=False)
+        except Exception:
+            pass
+
+    def _comp_start_transition(self, path, mode, duration_ms, manual=False):
+        """TAKE/fader pelo compositor: t anima, decks trocam de papel."""
+        comp = self._comp_widget
+        self._comp_transition = True
+        self._fader_pending_mode = str(mode or "FADE").upper()
+        self._fader_pending_ms = int(duration_ms or 500)
+        self._fader_was_manual = bool(manual)
+        self.transition_target_path = path
+        # áudio: PVW entra do IN tocando em volume 0 (crossfade)
+        self._vlc_begin_op()
+        self.transition_running = True
+        self._transition_started_ts = time.time()
+        self._transition_prev_pgm = self.pgm_path
+        self.transition_phase = "compositor"
+        self.trans_state.setText(
+            f"→ {self._fader_pending_mode} • {int(duration_ms)} ms")
+        self._fader_audio_begin(path)
+        self._fader_set_ui(0.0)
+        if manual:
+            comp.start_manual(self._fader_pending_mode)
+        else:
+            comp.start_auto(self._fader_pending_mode, duration_ms)
+        print(f"[compositor] transição {self._fader_pending_mode} "
+              f"{duration_ms}ms manual={manual}")
+
+    def _comp_on_progress(self, t):
+        if not self._comp_transition:
+            return
+        try:
+            self._fader_audio_set(float(t))
+        except Exception:
+            pass
+        try:
+            self._fader_on_progress(float(t))
+        except Exception:
+            pass
+
+    def _comp_on_finished(self, completed):
+        if not self._comp_transition:
+            return
+        self._comp_transition = False
+        self.transition_running = False
+        self._fader_manual_dragging = False
+        self._fader_set_ui(0.0)
+        self._vlc_end_op(100 if completed else 0)
+        self.trans_state.setText("")
+        self.set_live_status("LIVE")
+        if completed:
+            self._comp_finalize_swap()
+        else:
+            # voltou: PVW pausa de volta no IN, áudio do monitor volta
+            self._fader_audio_cancel()
+        self.transition_target_path = None
+
+    def _comp_finalize_swap(self):
+        """Troca de papéis estilo vMix/OBS, sem reload nem seek."""
+        comp = self._comp_widget
+        prev_path, prev_kind = self.pgm_path, self.pgm_kind
+        new_path, new_kind = self.pvw_path, self.pvw_kind
+        # decks e lados do compositor trocam juntos
+        self.pgm, self.pvw = self.pvw, self.pgm
+        try:
+            self.pgm.name = "PGM"
+            self.pvw.name = "PVW"
+        except Exception:
+            pass
+        if comp is not None:
+            comp.swap_sides()
+        self.pgm_path, self.pgm_kind = new_path, new_kind
+        self.pvw_path, self.pvw_kind = prev_path, prev_kind
+        # labels/estado
+        try:
+            self.pgm_file.setText(Path(new_path).name if new_path else "—")
+            self.pvw_file.setText(Path(prev_path).name if prev_path else "—")
+            self.pgm_state.setText("▶ NO AR" if new_kind == "video" else "● NO AR")
+            self.pvw_state.setText("⏸ PREVIEW" if prev_kind == "video" else "● PREVIEW")
+        except Exception:
+            pass
+        try:
+            if new_path:
+                self._update_marks_labels(new_path)
+            self.update_deck_borders()
+        except Exception:
+            pass
+        # áudio: novo PGM no volume do operador, desmutado (como o
+        # CUT clássico); novo PVW pausa e volta p/ o IN dele.
+        try:
+            self._fader_audio_state = None
+            if self.pgm is not None:
+                self.pgm_mute_btn.setChecked(False)
+                self.pgm.set_muted(False)
+                self.pgm.set_volume(int(self.pgm_vol.value()))
+                try:
+                    self.pgm.set_rate(float(getattr(self, "current_rate", 1.0) or 1.0))
+                except Exception:
+                    pass
+                if new_kind == "video" and not self.pgm.is_playing():
+                    self.pgm.play()
+        except Exception as e:
+            print("[compositor swap áudio pgm]", e)
+        try:
+            if self.pvw is not None and prev_kind == "video":
+                self.pvw.pause()
+                in_ms = self._get_marks(prev_path).get("in") or 0
+                self.pvw.set_time(int(in_ms))
+                self.pvw.show_first_frame(int(in_ms))
+            self._apply_pvw_monitor_audio()
+        except Exception as e:
+            print("[compositor swap pvw]", e)
+        try:
+            self.mark_dirty()
+        except Exception:
+            pass
+        print(f"[compositor] troca de papéis: PGM={Path(new_path).name if new_path else '—'} "
+              f"PVW={Path(prev_path).name if prev_path else '—'}")
+
+    def _comp_cut_swap(self, path):
+        """CUT p/ o que já está no PVW: troca instantânea de papéis."""
+        self._comp_transition = True
+        self._fader_pending_mode = "CUT"
+        self.transition_target_path = path
+        # PVW de vídeo entra tocando do IN (como o CUT clássico)
+        try:
+            if self.pvw_kind == "video" and self.pvw is not None:
+                in_ms = self._get_marks(path).get("in") or 0
+                self.pvw.set_time(int(in_ms))
+                self.pvw.play()
+        except Exception:
+            pass
+        self._comp_transition = False
+        self._comp_finalize_swap()
+        self.transition_target_path = None
+
+    def _comp_tick_housekeeping(self):
+        """Chamado do update_status: pacing contínuo, hwdec e stats."""
+        comp = getattr(self, "_comp_widget", None)
+        if comp is None or not self._comp_active:
+            return
+        try:
+            playing = False
+            for deck in (self.pgm, self.pvw):
+                if deck is not None and deck.player is not None \
+                        and deck.is_playing():
+                    playing = True
+                    break
+            comp.set_continuous(playing or self._comp_transition)
+        except Exception:
+            pass
+        # hwdec-current uma vez por deck (diagnóstico na GPU do Alan)
+        for deck in (self.pgm, self.pvw):
+            try:
+                if deck is None or deck.player is None:
+                    continue
+                if id(deck) in self._comp_hwdec_logged:
+                    continue
+                if deck.media_path:
+                    hw = deck.player.hwdec_current
+                    interop = None
+                    try:
+                        interop = deck.player.hwdec_interop
+                    except Exception:
+                        pass
+                    print(f"[compositor] {deck.name} hwdec-current={hw} "
+                          f"interop={interop}")
+                    self._comp_hwdec_logged.add(id(deck))
+            except Exception:
+                pass
+        # stats a cada ~5s, só log (estilo Render Time do vMix)
+        now = time.time()
+        if now - float(self._comp_stats_last or 0.0) >= 5.0:
+            self._comp_stats_last = now
+            try:
+                st = comp.stats
+                if int(st.get("presented") or 0) > 0:
+                    print(f"[compositor] render {float(st['render_ms']):.1f}ms/frame "
+                          f"· apresentados {st['presented']} "
+                          f"· swaps perdidos {st['missed']} "
+                          f"· canvas {st['canvas'][0]}x{st['canvas'][1]}")
+            except Exception:
+                pass
+
+
     def _fader_engine(self):
         eng = getattr(self, "_gpu_fader", None)
         if eng is None:
@@ -15949,9 +17331,39 @@ class StudioWindow(QMainWindow):
         eng = getattr(self, "_gpu_fader", None)
         if eng is not None and eng.active:
             self._cancel_visual_transition()
+        if getattr(self, "_comp_transition", False):
+            self._cancel_visual_transition()
 
     def _fader_slider_pressed(self):
         if getattr(self, "modo_ppt", False) or getattr(self, "ftb_running", False):
+            return
+        # Compositor permanente: a mão move o t direto no shader.
+        if getattr(self, "_comp_active", False):
+            comp = self._comp_widget
+            if self._comp_transition:
+                comp.grab_manual()  # mão manda sobre o TAKE automático
+                self._fader_manual_dragging = True
+                self._fader_was_manual = True
+                return
+            if self.transition_running:
+                return
+            prev = getattr(self, "pgm_path", None)
+            target = getattr(self, "pvw_path", None)
+            if not prev or not target:
+                self.trans_state.setText("Fader: carregue PVW e PGM")
+                QTimer.singleShot(60, lambda: self._fader_set_ui(0.0))
+                return
+            if not self._comp_eligible(media_kind(target)):
+                self.trans_state.setText("Fader: só imagem/vídeo/PDF (câmera usa TAKE)")
+                QTimer.singleShot(60, lambda: self._fader_set_ui(0.0))
+                return
+            mode = str(self.transition_combo.currentText() or "FADE").upper()
+            if mode not in ("FADE", "DIP"):
+                mode = "FADE"
+            self._comp_start_transition(
+                target, mode, self._vmix_fade_duration_ms(), manual=True)
+            self._fader_manual_dragging = True
+            comp.set_manual_t(self.fader_slider.value() / 1000.0)
             return
         eng = self._fader_engine()
         if eng.active:
@@ -15999,20 +17411,34 @@ class StudioWindow(QMainWindow):
         except Exception:
             pass
         if getattr(self, "_fader_manual_dragging", False):
-            self._fader_engine().set_manual_p(value / 1000.0)
+            if getattr(self, "_comp_transition", False):
+                self._comp_widget.set_manual_t(value / 1000.0)
+            else:
+                self._fader_engine().set_manual_p(value / 1000.0)
 
     def _fader_slider_released(self):
         if getattr(self, "_fader_manual_dragging", False):
             self._fader_manual_dragging = False
-            self._fader_engine().release_manual()
+            if getattr(self, "_comp_transition", False):
+                # ≥0,5 completa, <0,5 volta (proporcional, sem corte)
+                self._comp_widget.release_manual(
+                    getattr(self, "_fader_pending_ms", 500))
+            else:
+                self._fader_engine().release_manual()
 
     def _start_transition(self, path, transition, duration_ms):
-        """TAKE FADE/DIP: motor GPU (crossfade real) como caminho
-        principal; qualquer falha cai para o caminho antigo."""
+        """TAKE FADE/DIP: compositor permanente (v3.0.0) como caminho
+        principal; sem ele, motor GPU do fader; falha → caminho antigo."""
         prev = getattr(self, "pgm_path", None)
         if not prev or not path:
             return self._do_cut(path)
         mode = str(transition or "FADE").upper()
+        if mode in ("FADE", "DIP") and self._comp_eligible(media_kind(path)):
+            if self._comp_transition:
+                self._comp_widget.finish_now()
+                return
+            self._comp_start_transition(path, mode, duration_ms)
+            return
         if mode in ("FADE", "DIP"):
             try:
                 eng = self._fader_engine()
@@ -16184,6 +17610,12 @@ class StudioWindow(QMainWindow):
 
     def _cancel_visual_transition(self):
         """Cancela qualquer transição sem vazar overlay/thread/volume."""
+        if getattr(self, "_comp_transition", False):
+            try:
+                # volta p/ t=0; _comp_on_finished restaura áudio/PVW
+                self._comp_widget.cancel_transition()
+            except Exception as e:
+                print("[compositor] cancel:", e)
         eng = getattr(self, "_gpu_fader", None)
         if eng is not None and eng.active:
             try:
@@ -16551,6 +17983,10 @@ class StudioWindow(QMainWindow):
             self.live.setStyleSheet("color:#F0A020;font-weight:800;")
 
     def update_status(self):
+        try:
+            self._comp_tick_housekeeping()
+        except Exception:
+            pass
         try:
             self._inputs_update_vu_badges()
         except Exception:
@@ -17288,6 +18724,8 @@ class StudioWindow(QMainWindow):
 
     def _telao_watchdog_tick(self):
         """BLINDADO — só recupera timer/janela; não faz push agressivo."""
+        if self._comp_covers_pgm():
+            return  # v3.0.0: sem deck de telão p/ vigiar
         try:
             if not getattr(self, "_telao_user_open", False):
                 if getattr(self, "_telao_watchdog", None) and self._telao_watchdog.isActive():
@@ -17690,6 +19128,10 @@ class StudioWindow(QMainWindow):
     def _set_deck_fade(self, opacity):
         """Opacidade no PGM + TELÃO (still ou vídeo) — só visual, não mexe no motor."""
         op = max(0.0, min(1.0, float(opacity)))
+        if getattr(self, "_comp_active", False) and self._comp_widget is not None:
+            # FTB/PPT pelo nível de preto do shader (PGM+telão juntos)
+            self._comp_widget.set_black(1.0 - op)
+            return
         for aspect in (self.pgm_aspect, self.output_window.aspect):
             try:
                 target = aspect.still if aspect._mode == "still" else aspect.video
@@ -20354,6 +21796,22 @@ class StudioWindow(QMainWindow):
         except Exception:
             idx = 0
         pop.show_on_monitor(int(idx))
+        # v3.0.0: popout desenha a textura do compositor (PGM=mix,
+        # PVW=lado B) — o deck não tem janela nativa p/ rebind.
+        if getattr(self, "_comp_active", False) and self._comp_widget is not None \
+                and kind in (None, "video", "image", "pdf", "slide"):
+            try:
+                gl = CompTextureWidget(
+                    self._comp_widget, "mix" if role == "pgm" else "b", pop)
+                pop.video.hide()
+                pop.still.hide()
+                pop.layout().addWidget(gl)
+                gl.show()
+                pop.raise_()
+                pop.activateWindow()
+                return
+            except Exception as e:
+                print(f"[popout {role} compositor]", e)
         # conteúdo: still ou vídeo (rebind VLC para a superfície do popout)
         try:
             if kind in ("image", "pdf", "slide") and path:
@@ -20492,6 +21950,15 @@ class StudioWindow(QMainWindow):
             self._cancel_visual_transition()
         except Exception as e:
             print("[close cancel transition]", e)
+        try:
+            if getattr(self, "_comp_widget", None) is not None:
+                self._comp_widget.shutdown()
+            for _gl in (getattr(self, "_pvw_gl", None),
+                        getattr(self, "_telao_gl", None)):
+                if _gl is not None:
+                    _gl.shutdown()
+        except Exception as e:
+            print("[close compositor]", e)
         try:
             self.close_tool_pages()
         except Exception:
@@ -20659,6 +22126,24 @@ def main():
         )
     except Exception:
         pass
+    # Compositor v3.0.0: contextos OpenGL compartilhados entre
+    # PGM/PVW/TELÃO (texturas compartilháveis entre janelas) — tem
+    # que ser antes do QApplication. Vsync ligado (swapInterval=1):
+    # quem manda no ritmo de apresentação é a tela, como vMix/OBS.
+    try:
+        QApplication.setAttribute(Qt.AA_ShareOpenGLContexts, True)
+    except Exception as e:
+        print("[compositor] AA_ShareOpenGLContexts:", e)
+    if COMP_GL_OK and QSurfaceFormat is not None:
+        try:
+            _fmt = QSurfaceFormat()
+            _fmt.setSwapInterval(1)
+            _fmt.setDepthBufferSize(0)
+            _fmt.setStencilBufferSize(0)
+            _fmt.setSamples(0)
+            QSurfaceFormat.setDefaultFormat(_fmt)
+        except Exception as e:
+            print("[compositor] surface format:", e)
     app = QApplication(sys.argv)
     app.setApplicationName("A Media Presenter")
     app.setFont(QFont("Segoe UI", 9))
