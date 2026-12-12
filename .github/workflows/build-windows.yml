@@ -1,0 +1,91 @@
+name: Build Windows app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v4
+
+      - name: Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller imageio-ffmpeg
+
+      - name: Baixar libmpv (shinchiro, release mais recente)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "github-actions" }
+          $release = Invoke-RestMethod -Headers $headers `
+            -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
+          # pacote de desenvolvimento x86_64 (evita a variante -v3-, que exige CPU nova)
+          $asset = $release.assets |
+            Where-Object { $_.name -match '^mpv-dev-x86_64-\d.*\.7z$' -and $_.name -notmatch '-v3-' } |
+            Select-Object -First 1
+          if (-not $asset) { throw "Asset mpv-dev-x86_64 nao encontrado na release $($release.tag_name)" }
+          Write-Host "libmpv: $($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv-dev.7z
+          7z x mpv-dev.7z -ompv-dev -y | Out-Null
+          $dll = Get-ChildItem -Recurse mpv-dev -Filter "libmpv-2.dll" | Select-Object -First 1
+          if (-not $dll) { throw "libmpv-2.dll nao encontrada no pacote" }
+          Copy-Item $dll.FullName .\libmpv-2.dll
+          Write-Host "libmpv-2.dll pronta ($([math]::Round((Get-Item .\libmpv-2.dll).Length / 1MB, 1)) MB)"
+
+      - name: Preparar ffmpeg.exe (via imageio-ffmpeg)
+        shell: pwsh
+        run: |
+          $src = python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+          Copy-Item $src .\ffmpeg.exe
+          .\ffmpeg.exe -version | Select-Object -First 1
+
+      - name: Baixar yt-dlp.exe (release oficial mais recente)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest `
+            -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
+            -OutFile yt-dlp.exe
+          .\yt-dlp.exe --version
+
+      - name: Compilar com PyInstaller
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --onefile --windowed --noupx `
+            --name A_Media_Presenter `
+            --add-binary "libmpv-2.dll;." `
+            --add-binary "ffmpeg.exe;." `
+            --add-binary "yt-dlp.exe;." `
+            --collect-all cv2 `
+            --collect-all pymupdf `
+            --collect-all sounddevice `
+            --hidden-import mpv `
+            A_Media_Presenter.py
+
+      - name: Smoke test (--versao)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath .\dist\A_Media_Presenter.exe `
+            -ArgumentList "--versao" -Wait -PassThru -NoNewWindow
+          Write-Host "exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "Smoke test falhou" }
+          Get-Item .\dist\A_Media_Presenter.exe |
+            ForEach-Object { Write-Host "exe: $([math]::Round($_.Length / 1MB, 1)) MB" }
+
+      - name: Publicar artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: A_Media_Presenter_windows
+          path: dist/A_Media_Presenter.exe
+          if-no-files-found: error
