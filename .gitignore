@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller / builds
+build/
+dist/
+*.spec
+
+# Binários baixados para a build (não versionar)
+libmpv-2.dll
+mpv-2.dll
+ffmpeg.exe
+yt-dlp.exe
+mpv-dev.7z
+
+# Cache e arquivos do usuário
+*.log
+crash_open.txt
+Downloads/
+*.mp4
+*.mkv
+*.mov
+*.webm
+
+# Sistema/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
