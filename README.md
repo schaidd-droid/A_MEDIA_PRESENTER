@@ -36,8 +36,22 @@ eventos, não é um produto comercial acabado.
 - **Telão**: saída em outro monitor, com formato configurável (SRC/WS/4:3/Stretch).
 - **Câmeras** (webcam/captura) como entrada, com recorte e overlay.
 - **Legendas** para o telão e transcrição offline opcional (Vosk).
-- **Download** de vídeos públicos (YouTube, Vimeo, TikTok etc.) via yt-dlp.
-- **Cronômetro/relógio** de apresentador embutido.
+- **Download** de vídeos públicos (YouTube, Vimeo, TikTok etc.) via yt-dlp
+  (módulo da playlist).
+- **Cronômetro/relógio** de apresentador do studio (overlay nos decks).
+- **Presenter solo** (v3.1.0): os programas embutidos Cronômetro e
+  Download (páginas independentes) foram removidos — só o Studio.
+- **PVW vivo** (v3.1.0): o vídeo do Preview toca continuamente
+  (mudo, em loop entre as marcas IN/OUT), como input vivo do vMix,
+  para o TAKE não engasgar nos primeiros quadros. Pausar o PVW
+  manualmente continua valendo; desliga com `"pvw_vivo": false`
+  em `"operador"` no `config.json`.
+- **Diagnóstico do fade** (botão **DIAG** no topo): motor ativo ou
+  fallback (e o motivo), hwdec de cada deck, render ms/frame,
+  quadros apresentados/perdidos e os intervalos entre quadros da
+  última transição (mín/média/máx + atrasados) — fotografável.
+  Cada transição também é registrada em
+  `Documentos/A_Media_Presenter/transicoes.log`.
 - **Assistente de IA local** opcional (Ollama).
 - Medidores de áudio (VU), projetos salvos em JSON e autosave de emergência.
 - **Configurações do operador persistem** entre aberturas (modo e duração
@@ -75,7 +89,7 @@ python A_Media_Presenter.py
   `Documentos\A_Media_Presenter` e em pastas comuns do mpv).
 - **ffmpeg**: recomendado no PATH (miniaturas, VU e junção de downloads).
   Sem ele o programa abre, mas perde esses recursos.
-- **yt-dlp**: para a página de Download — `pip install -U yt-dlp`
+- **yt-dlp**: para o download da playlist — `pip install -U yt-dlp`
   ou o `yt-dlp.exe` ao lado do programa.
 - Recursos opcionais: `pip install ollama` (IA local) e
   `pip install vosk` (legendas automáticas, requer modelo do Vosk).
