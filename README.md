@@ -46,6 +46,9 @@ eventos, não é um produto comercial acabado.
   para o TAKE não engasgar nos primeiros quadros. Pausar o PVW
   manualmente continua valendo; desliga com `"pvw_vivo": false`
   em `"operador"` no `config.json`.
+- **Compositor liga de verdade** (v3.2.1): corrigido o callback
+  `get_proc_address` passado ao libmpv (precisava ser CFUNCTYPE);
+  sem isso o programa caía sempre para o motor clássico.
 - **Fade sem demora/desbotamento** (v3.2.0): a barra Fade nunca
   fica em zero (mínimo 100 ms; config antiga com 0 volta p/ 500 ms
   ao abrir, com a UI mostrando o valor real). Os dois lados do

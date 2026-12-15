@@ -3,6 +3,17 @@
 A Media Presenter
 Studio de mídia com MPV (PVW | Controles | PGM | TELÃO)
 
+v3.2.1 — Hotfix: o compositor nunca ligava (DIAG do Alan):
+- Causa: o get_proc_address passado ao MpvRenderContext era uma
+  função Python pura, mas o campo da struct MpvOpenGLInitParams
+  é CFUNCTYPE — o python-mpv recusava com "TypeError: expected
+  CFunctionType instance, got function" e o programa caía para o
+  motor clássico (demora/desbotamento) em todo TAKE. Agora a
+  função é envolvida em mpv.MpvGlGetProcAddressFn e a referência
+  fica viva enquanto o render context existir.
+- DIAG: estado dos decks como "sem mídia/pausado/tocando" em vez
+  de True/False.
+
 v3.2.0 — Fade sem demora de 2–3 s nem perda de cor no início:
 - ITEM Nº 1 (evidência do Alan: "barra de fade está em zero"):
   o slider permitia 0 e a persistência salvava/restaurava o 0.
@@ -125,7 +136,7 @@ v2.0.0 — Fader de transição estilo vMix/OBS:
   oculta --versao.
 """
 
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.2.1"
 
 import os
 import sys
@@ -8556,7 +8567,10 @@ if COMP_GL_OK:
             self._still_tex = {"a": None, "b": None}
             self._render_ctx = {}   # id(deck) -> MpvRenderContext
             self._ctx_decks = {}    # id(deck) -> deck (mantém referência)
-            self._proc_fn = None
+            # id(deck) -> CFUNCTYPE do get_proc_address. Precisa ficar
+            # VIVO enquanto o render context existir: o libmpv guarda o
+            # ponteiro C e chama de volta; se o GC coletar, crash.
+            self._proc_fns = {}
             self._mix = _MixProgram()
             self._fbo = {"a": None, "b": None, "mix": None}
             self._canvas = (1280, 720)
@@ -8964,12 +8978,21 @@ if COMP_GL_OK:
                 except Exception:
                     return 0
 
-            self._proc_fn = _get_proc_address
+            # O campo get_proc_address da struct MpvOpenGLInitParams é
+            # do tipo CFUNCTYPE (mpv.MpvGlGetProcAddressFn): passar a
+            # função Python pura gera "TypeError: expected
+            # CFunctionType instance, got function" — foi isso que
+            # impediu o compositor de ligar (v3.2.0, DIAG do Alan).
+            # Envolver no tipo e manter a referência viva no dict.
+            proc_fn = mpv.MpvGlGetProcAddressFn(_get_proc_address)
+            self._proc_fns[id(deck)] = proc_fn
             ctx = mpv.MpvRenderContext(
                 deck.player, "opengl",
-                opengl_init_params={"get_proc_address": _get_proc_address},
+                opengl_init_params={"get_proc_address": proc_fn},
             )
             # Callback vem de thread do mpv: só emite sinal queued.
+            # (O python-mpv envolve o update_cb no RenderUpdateFn
+            # dele e mantém a referência no próprio contexto.)
             ctx.update_cb = lambda: self._mpv_frame.emit()
             self._render_ctx[id(deck)] = ctx
             self._ctx_decks[id(deck)] = deck
@@ -8987,6 +9010,9 @@ if COMP_GL_OK:
                     print("[compositor] free render ctx:", e)
             self._render_ctx = {}
             self._ctx_decks = {}
+            # Só depois do free() de todos: o libmpv não chama mais
+            # o get_proc_address, então o CFUNCTYPE pode morrer.
+            self._proc_fns = {}
 
         def _on_context_destroyed(self):
             # Contexto Qt morrendo: libera os render contexts do mpv
@@ -17189,9 +17215,16 @@ class StudioWindow(QMainWindow):
             cfg_ms, eff_ms, mode_txt = -1, FADE_DEFAULT_MS, "?"
         lines.append(f"Transição: {mode_txt} · barra Fade {cfg_ms} ms · "
                      f"duração efetiva do TAKE {eff_ms} ms")
+        def _deck_state(deck, path):
+            if deck is None or not path:
+                return "sem mídia"
+            try:
+                return "tocando" if deck.is_playing() else "pausado"
+            except Exception:
+                return "?"
         lines.append(f"PVW vivo: {'ligado' if getattr(self, '_pvw_live_enabled', True) else 'desligado'}"
-                     f" · PVW tocando: {bool(self.pvw and self.pvw.is_playing()) if getattr(self, 'pvw', None) else False}"
-                     f" · PGM tocando: {bool(self.pgm and self.pgm.is_playing()) if getattr(self, 'pgm', None) else False}")
+                     f" · PVW: {_deck_state(getattr(self, 'pvw', None), getattr(self, 'pvw_path', None))}"
+                     f" · PGM: {_deck_state(getattr(self, 'pgm', None), getattr(self, 'pgm_path', None))}")
         hw = getattr(self, "_comp_hwdec_state", {}) or {}
         for name in ("PGM", "PVW"):
             st = hw.get(name)
