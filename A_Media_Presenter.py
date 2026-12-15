@@ -3,6 +3,24 @@
 A Media Presenter
 Studio de mídia com MPV (PVW | Controles | PGM | TELÃO)
 
+v3.2.2 — Monitores pretos com o compositor ligado (DIAG do Alan):
+- Compositor ligou na v3.2.1 (render 1,4 ms/frame, transição
+  sem quadros atrasados), mas PVW/PGM ficavam PRETOS ao carregar
+  os vídeos. Causa principal: após desenhar na textura composta,
+  mix_fbo.release() liga o framebuffer 0 e o desenho de
+  apresentação ia para lá — o QOpenGLWidget exibe o FBO próprio
+  dele (defaultFramebufferObject), que ficava preto. Agora a
+  apresentação religa o FBO do widget (PGM, PVW e telão).
+- Blindagens do mesmo sintoma (tela preta com render contando):
+  filtros LINEAR/clamp explícitos nas texturas dos FBOs (min
+  filter de mipmap sem mipmaps amostra preto), locations de
+  atributo conferidas pós-link (pos sem dados = quad degenerado),
+  e programa/VAO dos widgets de textura destruídos quando o
+  contexto GL é recriado.
+- DIAG ganha sonda de imagem: luminância média das texturas
+  PGM/PVW/composta, separando "mpv entrega preto" de "shader ou
+  apresentação mostra preto".
+
 v3.2.1 — Hotfix: o compositor nunca ligava (DIAG do Alan):
 - Causa: o get_proc_address passado ao MpvRenderContext era uma
   função Python pura, mas o campo da struct MpvOpenGLInitParams
@@ -136,7 +154,7 @@ v2.0.0 — Fader de transição estilo vMix/OBS:
   oculta --versao.
 """
 
-APP_VERSION = "3.2.1"
+APP_VERSION = "3.2.2"
 
 import os
 import sys
@@ -8223,6 +8241,32 @@ def first_frames_summary(intervals_ms, ideal_ms=16.7, count=10):
             "first_max_ms": max(vals) if vals else 0.0}
 
 
+def mean_luminance_rgba(data):
+    """Luminância média (0..1) de pixels RGBA8888 crus.
+
+    Puro/testável. Usado pela sonda do DIAG (v3.2.2): amostra o
+    FBO de cada lado e o composto p/ separar "mpv entrega preto"
+    (lados ~0%) de "shader/apresentação mostra preto" (lados com
+    imagem, composta/monitor preto). None se não há dado válido.
+    """
+    if not data:
+        return None
+    try:
+        raw = bytes(data)
+    except Exception:
+        return None
+    n = len(raw) // 4
+    if n <= 0:
+        return None
+    total = 0.0
+    for i in range(n):
+        r = raw[i * 4]
+        g = raw[i * 4 + 1]
+        b = raw[i * 4 + 2]
+        total += 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return total / (n * 255.0)
+
+
 def format_first_frames(summary):
     if not summary or not summary.get("first"):
         return "primeiros quadros: sem medição"
@@ -8448,6 +8492,15 @@ class _MixProgram:
         prog.bindAttributeLocation("uv", 1)
         if not prog.link():
             raise RuntimeError("link shader: " + prog.log())
+        # Confere as locations REAIS pós-link (v3.2.2): se o driver
+        # ignorar o bindAttributeLocation, habilitar 0/1 fixos pode
+        # deixar o atributo pos sem dados → quad degenerado → tela
+        # preta com render contando. Location -1 = erro visível.
+        loc_pos = prog.attributeLocation("pos")
+        loc_uv = prog.attributeLocation("uv")
+        if loc_pos < 0 or loc_uv < 0:
+            raise RuntimeError(
+                f"atributos do shader sem location: pos={loc_pos} uv={loc_uv}")
         self.program = prog
         # quad tela cheia: pos xy + uv (v=0 embaixo, padrão GL)
         import array as _array
@@ -8465,10 +8518,10 @@ class _MixProgram:
         self.vbo.bind()
         self.vbo.allocate(verts.tobytes(), len(verts) * 4)
         prog.bind()
-        prog.enableAttributeArray(0)
-        prog.setAttributeBuffer(0, 0x1406, 0, 2, 16)   # GL_FLOAT
-        prog.enableAttributeArray(1)
-        prog.setAttributeBuffer(1, 0x1406, 8, 2, 16)
+        prog.enableAttributeArray(loc_pos)
+        prog.setAttributeBuffer(loc_pos, 0x1406, 0, 2, 16)   # GL_FLOAT
+        prog.enableAttributeArray(loc_uv)
+        prog.setAttributeBuffer(loc_uv, 0x1406, 8, 2, 16)
         prog.release()
         self.vao.release()
         self._loc = {}
@@ -8496,7 +8549,19 @@ class _MixProgram:
         """Desenha a mistura no FBO atualmente ligado."""
         self.ensure()
         gl.glViewport(0, 0, max(1, int(width)), max(1, int(height)))
+        # Estado GL limpo (v3.2.2): o Qt/libmpv podem deixar
+        # scissor/depth/cull/color-mask ligados no contexto; um
+        # scissor herdado fora do quad apaga a imagem em TODOS os
+        # destinos (PGM/PVW/telão pretos com render contando).
         gl.glDisable(0x0BE2)  # GL_BLEND: mistura é aritmética no shader
+        gl.glDisable(0x0C11)  # GL_SCISSOR_TEST
+        gl.glDisable(0x0B71)  # GL_DEPTH_TEST
+        gl.glDisable(0x0B90)  # GL_STENCIL_TEST
+        gl.glDisable(0x0B44)  # GL_CULL_FACE
+        try:
+            gl.glColorMask(True, True, True, True)
+        except Exception:
+            pass
         prog = self.program
         prog.bind()
         gl.glActiveTexture(0x84C0)  # GL_TEXTURE0
@@ -8887,6 +8952,51 @@ if COMP_GL_OK:
             fbo = self._fbo.get(side)
             return int(fbo.texture()) if fbo is not None else 0
 
+        def probe_luminance(self):
+            """Luminância média amostral dos FBOs (DIAG v3.2.2).
+
+            Lê uma janelinha central de cada FBO (lados + composto)
+            com glReadPixels. Separa "mpv entrega preto" (lados
+            ~0%) de "shader/apresentação mostra preto" (lados com
+            imagem e composta preta, ou composta com imagem e
+            monitor preto). Barato: só quando o DIAG é montado.
+            Devolve {"a": float|None, "b": ..., "mix": ...}.
+            """
+            out = {"a": None, "b": None, "mix": None}
+            if not self._gl_ready or self._failed:
+                return out
+            try:
+                self.makeCurrent()
+                try:
+                    gl = self.context().functions()
+                    cw, ch = self._canvas
+                    w = max(1, min(48, cw))
+                    h = max(1, min(27, ch))
+                    x = max(0, (cw - w) // 2)
+                    y = max(0, (ch - h) // 2)
+                    try:
+                        gl.glPixelStorei(0x0D05, 1)  # GL_PACK_ALIGNMENT
+                    except Exception:
+                        pass
+                    for key in ("a", "b", "mix"):
+                        fbo = self._fbo.get(key)
+                        if fbo is None:
+                            continue
+                        try:
+                            fbo.bind()
+                            data = gl.glReadPixels(
+                                x, y, w, h, 0x1908, 0x1401)  # RGBA/UBYTE
+                            out[key] = mean_luminance_rgba(data)
+                        except Exception as e:
+                            print(f"[compositor] sonda {key}:", e)
+                    gl.glBindFramebuffer(
+                        0x8D40, int(self.defaultFramebufferObject()))
+                finally:
+                    self.doneCurrent()
+            except Exception as e:
+                print("[compositor] sonda luminância:", e)
+            return out
+
         def side_uv(self, side):
             """(uv_transform, flip) do lado, p/ desenhar fora daqui."""
             still = self._stills.get(side)
@@ -8951,6 +9061,21 @@ if COMP_GL_OK:
                 self._fbo[key] = QOpenGLFramebufferObject(size[0], size[1], fmt)
                 if old is not None:
                     del old
+                # Filtros explícitos (v3.2.2): textura de FBO com
+                # min filter de mipmap sem mipmaps gerados é
+                # "incompleta" e amostra PRETO no shader — tela
+                # preta com render contando. LINEAR + clamp sempre,
+                # sem depender do default do Qt/driver.
+                try:
+                    gl = self.context().functions()
+                    gl.glBindTexture(0x0DE1, int(self._fbo[key].texture()))
+                    gl.glTexParameteri(0x0DE1, 0x2801, 0x2601)  # MIN=LINEAR
+                    gl.glTexParameteri(0x0DE1, 0x2800, 0x2601)  # MAG=LINEAR
+                    gl.glTexParameteri(0x0DE1, 0x2802, 0x812F)  # WRAP_S=CLAMP
+                    gl.glTexParameteri(0x0DE1, 0x2803, 0x812F)  # WRAP_T=CLAMP
+                    gl.glBindTexture(0x0DE1, 0)
+                except Exception as e:
+                    print("[compositor] filtros FBO:", e)
             self._canvas = size
             self.stats["canvas"] = size
             self._force_render = {"a": True, "b": True}
@@ -9218,7 +9343,16 @@ if COMP_GL_OK:
                     self._canvas[0], self._canvas[1],
                 )
                 mix_fbo.release()
-            # apresenta a composta no widget do PGM
+            # Apresenta a composta no widget do PGM. ATENÇÃO: o
+            # QOpenGLWidget exibe o FBO PRÓPRIO dele, não o
+            # framebuffer 0 — mix_fbo.release() liga o 0 e o desenho
+            # de apresentação se perdia (monitor PGM preto com o
+            # compositor renderizando saudável, DIAG do Alan na
+            # v3.2.1). Religar o defaultFramebufferObject do widget.
+            gl.glBindFramebuffer(0x8D40,  # GL_FRAMEBUFFER
+                                 int(self.defaultFramebufferObject()))
+            gl.glClearColor(0.0, 0.0, 0.0, 1.0)
+            gl.glClear(0x4000)  # GL_COLOR_BUFFER_BIT
             dpr = float(self.devicePixelRatioF() or 1.0)
             vw = max(1, int(self.width() * dpr))
             vh = max(1, int(self.height() * dpr))
@@ -9258,13 +9392,33 @@ if COMP_GL_OK:
 
         def initializeGL(self):
             try:
+                ctx = self.context()
+                if ctx is not None:
+                    # Contexto recriado (monitor/DPI): programa/VAO
+                    # antigos morrem com ele — sem isso o draw usa
+                    # objetos mortos e o monitor fica preto.
+                    ctx.aboutToBeDestroyed.connect(self._on_ctx_destroyed)
                 self._mix.ensure()   # inclui uniforms pré-resolvidos
             except Exception as e:
                 print("[compositor] textura initializeGL:", e)
 
+        def _on_ctx_destroyed(self):
+            try:
+                self.makeCurrent()
+                self._mix.destroy()
+                self.doneCurrent()
+            except Exception:
+                self._mix.destroy()
+
         def paintGL(self):
             try:
                 gl = self.context().functions()
+                # Desenha no FBO do próprio widget (nunca no 0):
+                # mesmo cuidado do CompositorWidget (v3.2.2).
+                gl.glBindFramebuffer(
+                    0x8D40, int(self.defaultFramebufferObject()))
+                gl.glClearColor(0.0, 0.0, 0.0, 1.0)
+                gl.glClear(0x4000)  # GL_COLOR_BUFFER_BIT
                 dpr = float(self.devicePixelRatioF() or 1.0)
                 vw = max(1, int(self.width() * dpr))
                 vh = max(1, int(self.height() * dpr))
@@ -17201,6 +17355,22 @@ class StudioWindow(QMainWindow):
                          f"PVW há {comp.side_render_age_ms('b')} ms "
                          f"(renders PGM {comp._side_render_count.get('a', 0)} · "
                          f"PVW {comp._side_render_count.get('b', 0)})")
+            # Sonda de imagem (v3.2.2): luminância média das
+            # texturas. Lados ~0% = mpv entrega preto; lados com
+            # imagem e composta ~0% = shader; composta com imagem
+            # e monitor preto = apresentação/widget.
+            try:
+                lum = comp.probe_luminance()
+            except Exception:
+                lum = {}
+            def _lum_txt(v):
+                return "não medido" if v is None else f"{v * 100:.0f}%"
+            lines.append(
+                "Imagem nas texturas (luminância média): "
+                f"PGM {_lum_txt(lum.get('a'))} · "
+                f"PVW {_lum_txt(lum.get('b'))} · "
+                f"composta {_lum_txt(lum.get('mix'))} "
+                "(0% = textura preta)")
         else:
             reason = getattr(self, "_comp_fallback_reason", "") or "desligado"
             lines.append(f"Motor: CLÁSSICO (fallback) — motivo: {reason}")

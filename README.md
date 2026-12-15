@@ -46,6 +46,11 @@ eventos, não é um produto comercial acabado.
   para o TAKE não engasgar nos primeiros quadros. Pausar o PVW
   manualmente continua valendo; desliga com `"pvw_vivo": false`
   em `"operador"` no `config.json`.
+- **Imagem nos monitores** (v3.2.2): com o compositor ligado, os
+  monitores PVW/PGM ficavam pretos — o desenho de apresentação ia
+  para o framebuffer errado (o QOpenGLWidget exibe o FBO próprio).
+  Corrigido, com filtros de textura explícitos e sonda de
+  luminância das texturas no DIAG.
 - **Compositor liga de verdade** (v3.2.1): corrigido o callback
   `get_proc_address` passado ao libmpv (precisava ser CFUNCTYPE);
   sem isso o programa caía sempre para o motor clássico.
