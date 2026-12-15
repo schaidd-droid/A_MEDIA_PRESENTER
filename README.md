@@ -46,6 +46,14 @@ eventos, não é um produto comercial acabado.
   para o TAKE não engasgar nos primeiros quadros. Pausar o PVW
   manualmente continua valendo; desliga com `"pvw_vivo": false`
   em `"operador"` no `config.json`.
+- **Rede anti-preto + sonda consertada** (v3.2.3): a sonda de
+  luminância do DIAG media de verdade (a chamada antiga ao
+  glReadPixels era inválida no PySide6) e qualquer erro GL
+  aparece nomeado no DIAG/`compositor.log` (status dos FBOs,
+  log do shader, funções que o libmpv pediu e não recebeu).
+  Se, com vídeo tocando nos dois decks, a imagem ficar preta
+  por mais de ~2,5 s, o programa cai sozinho para o motor
+  clássico com aviso — nunca sem imagem no ar.
 - **Imagem nos monitores** (v3.2.2): com o compositor ligado, os
   monitores PVW/PGM ficavam pretos — o desenho de apresentação ia
   para o framebuffer errado (o QOpenGLWidget exibe o FBO próprio).
