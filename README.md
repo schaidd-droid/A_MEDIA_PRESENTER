@@ -46,6 +46,19 @@ eventos, não é um produto comercial acabado.
   para o TAKE não engasgar nos primeiros quadros. Pausar o PVW
   manualmente continua valendo; desliga com `"pvw_vivo": false`
   em `"operador"` no `config.json`.
+- **Mistura à prova de estado herdado** (v3.2.4): a sonda da
+  v3.2.3 provou onde estava o preto — lados com imagem
+  (PGM 69% · PVW 46%), composta 0%: o libmpv entregava os
+  vídeos, mas o passe de mistura desenhava preto sem erro,
+  por depender de estado GL capturado/herdado (atributos num
+  VAO e estado que o libmpv não restaura ao renderizar os
+  decks). Agora cada desenho da mistura re-especifica tudo
+  do zero (estado, samplers, buffers, uniforms, atributos
+  sem VAO), com autoteste de cores conhecidas na abertura e
+  linha de prova do mix no DIAG. A rede anti-preto também
+  passou a disparar com um deck só tocando (PGM com imagem +
+  composta preta), e a sonda ficou limpa (toImage, sem spam
+  de erro repetido no DIAG).
 - **Rede anti-preto + sonda consertada** (v3.2.3): a sonda de
   luminância do DIAG media de verdade (a chamada antiga ao
   glReadPixels era inválida no PySide6) e qualquer erro GL

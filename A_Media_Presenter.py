@@ -3,6 +3,39 @@
 A Media Presenter
 Studio de mídia com MPV (PVW | Controles | PGM | TELÃO)
 
+v3.2.4 — Passe de mistura à prova de estado herdado (DIAG v3.2.3):
+- A sonda da v3.2.3 localizou o preto: luminância PGM 69% ·
+  PVW 46% · composta 0% — os vídeos CHEGAM nas texturas dos
+  decks (libmpv/hwdec saudáveis), mas o passe de mistura
+  desenhava preto sem erro GL. Causa: o desenho dependia de
+  estado GL capturado/herdado — atributos capturados uma vez
+  num VAO (que não é compartilhável entre contextos e o
+  libmpv troca o VAO/atributos do contexto ao renderizar os
+  decks) e estado que o libmpv não promete restaurar
+  (sampler object com filtro de mipmap → textura do FBO sem
+  mipmaps amostra preto; draw buffer GL_NONE; alpha
+  test/rasterizer discard/logic op). Tudo apaga o quad em
+  silêncio, sem glGetError.
+- Correção: cada desenho do mix re-especifica tudo do zero —
+  estado limpo completo, samplers desligados, draw/read
+  buffer no attachment 0, parâmetros LINEAR/clamp/nivel 0
+  nas texturas-fonte, uniforms 1i/1f explícitos e atributos
+  re-especificados no VAO padrão (sem VAO), igual ao overlay
+  do fader clássico. Autoteste na inicialização (A=vermelho,
+  B=verde → luminância da composta) + linha "mix:" no DIAG
+  com programa/locations/pesos/viewport/erro pós-draw provam
+  o passe na máquina do Alan.
+- Watchdog anti-preto ampliado: dispara também com um deck
+  só tocando quando o lado tem imagem e a composta está
+  preta (caso real: PGM tocando, PVW pausado — a v3.2.3
+  exigia os dois tocando e nunca disparou). Vídeo preto
+  legítimo no PGM não dispara.
+- Sonda limpa: toImage() como caminho único (o glReadPixels
+  do PySide6 rejeita o endereço ctypes e inundava o DIAG com
+  o mesmo erro, expulsando erros GL reais). getProcAddress
+  NULL vira informativo (funções opcionais que o libmpv
+  sonda e o Qt não expõe), fora da lista de erros.
+
 v3.2.3 — Sonda de imagem consertada + rede anti-preto (DIAG v3.2.2):
 - A sonda de luminância retornava "não medido" em tudo: o
   glReadPixels do PySide6 exige o endereço do buffer como 7º
@@ -177,7 +210,7 @@ v2.0.0 — Fader de transição estilo vMix/OBS:
   oculta --versao.
 """
 
-APP_VERSION = "3.2.3"
+APP_VERSION = "3.2.4"
 
 import os
 import sys
@@ -8328,20 +8361,29 @@ def gl_fbo_status_name(code):
 
 
 class BlackWatchdog:
-    """Rede anti-preto do compositor (pura/testável, v3.2.3).
+    """Rede anti-preto do compositor (pura/testável, v3.2.3/v3.2.4).
 
     Alimentada com luminâncias medidas (0..1 ou None) e estado
-    dos decks. Só dispara fallback quando, por sustain_ms
-    contínuos: vídeo TOCANDO nos dois decks E luminância ~0
-    (< threshold) nos dois lados E na composta. Qualquer
-    medição faltando, lado com imagem ou deck parado zera o
-    relógio — vídeo legitimamente preto de um lado só, still,
-    FTB/DIP e transição não derrubam o compositor.
+    dos decks. Dispara fallback quando, por sustain_ms contínuos
+    fora de transição/FTB/still, a composta está ~preta
+    (< threshold) E isso é impossível com imagem de verdade:
+    - v3.2.4 (caso real do Alan): um lado TOCANDO tem imagem
+      (> image_threshold) mas a composta sai preta — o passe de
+      mistura está quebrado, mesmo com o outro deck pausado
+      (na v3.2.3 o watchdog exigia os dois tocando e os dois
+      lados pretos, então nunca disparou p/ ele); ou
+    - v3.2.3: os dois decks tocando e os dois lados + composta
+      ~pretos (mpv entregando preto).
+    Vídeo legitimamente preto no PGM com PVW pausado/com imagem
+    NÃO dispara: o lado que toca não tem imagem, a composta
+    preta é o esperado. Medição faltando zera o relógio.
     """
 
-    def __init__(self, threshold=0.01, sustain_ms=2500.0):
+    def __init__(self, threshold=0.01, sustain_ms=2500.0,
+                 image_threshold=0.02):
         self.threshold = float(threshold)
         self.sustain_ms = float(sustain_ms)
+        self.image_threshold = float(image_threshold)
         self._since_ms = None
         self.tripped = False
 
@@ -8355,9 +8397,17 @@ class BlackWatchdog:
         if self.tripped:
             return False
         vals = (lum_a, lum_b, lum_mix)
-        black = (not blocked and playing_a and playing_b
-                 and all(v is not None and float(v) < self.threshold
-                         for v in vals))
+        measured = all(v is not None for v in vals)
+        mix_black = measured and float(lum_mix) < self.threshold
+        # lado tocando com imagem, composta preta = mix quebrado
+        mix_broken = mix_black and (
+            (playing_a and float(lum_a) > self.image_threshold)
+            or (playing_b and float(lum_b) > self.image_threshold))
+        # mpv entregando preto nos dois lados tocando
+        sides_black = (mix_black and playing_a and playing_b
+                       and float(lum_a) < self.threshold
+                       and float(lum_b) < self.threshold)
+        black = not blocked and (mix_broken or sides_black)
         if not black:
             self._since_ms = None
             return False
@@ -8582,8 +8632,14 @@ class _MixProgram:
         self.vao = None
         self.vbo = None
         self._loc = {}
+        self._loc_pos = -1
+        self._loc_uv = -1
         self.log = ""          # log do driver (compilação/link)
         self.missing_uniforms = []
+        # último desenho (DIAG v3.2.4): prova do passe de mix —
+        # pesos, texturas, viewport, locations e erro GL pós-draw
+        self.last_draw = {}
+        self.diag = "mix: nenhum desenho ainda"
 
     def ensure(self):
         if self.program is not None and self.program.isLinked():
@@ -8612,6 +8668,8 @@ class _MixProgram:
         if loc_pos < 0 or loc_uv < 0:
             raise RuntimeError(
                 f"atributos do shader sem location: pos={loc_pos} uv={loc_uv}")
+        self._loc_pos = int(loc_pos)
+        self._loc_uv = int(loc_uv)
         self.program = prog
         # quad tela cheia: pos xy + uv (v=0 embaixo, padrão GL)
         import array as _array
@@ -8621,20 +8679,25 @@ class _MixProgram:
             -1.0,  1.0, 0.0, 1.0,
              1.0,  1.0, 1.0, 1.0,
         ])
-        self.vao = QOpenGLVertexArrayObject()
-        self.vao.create()
-        self.vao.bind()
+        # v3.2.4: SEM VAO. O DIAG do Alan (Iris Xe, perfil de
+        # compatibilidade) provou lados com imagem e composta
+        # 0% — o passe de mix desenhava preto sem erro GL. O
+        # estado capturado uma vez no VAO (atributos) é o elo
+        # frágil: VAO não é compartilhável entre contextos,
+        # o libmpv mexe no estado de atributos/VAO do contexto
+        # entre um desenho e outro, e qualquer elo quebrado
+        # vira quad degenerado silencioso. Agora cada draw()
+        # re-especifica atributos+uniforms+estado do zero no
+        # VAO padrão (perfil de compatibilidade tem VAO 0),
+        # igual ao overlay do fader clássico, que sempre
+        # funcionou. Custo: ~10 chamadas GL por quadro.
+        self.vao = None
         self.vbo = QOpenGLBuffer(QOpenGLBuffer.VertexBuffer)
-        self.vbo.create()
+        if not self.vbo.create():
+            raise RuntimeError("VBO do quad de mistura não criou")
         self.vbo.bind()
         self.vbo.allocate(verts.tobytes(), len(verts) * 4)
-        prog.bind()
-        prog.enableAttributeArray(loc_pos)
-        prog.setAttributeBuffer(loc_pos, 0x1406, 0, 2, 16)   # GL_FLOAT
-        prog.enableAttributeArray(loc_uv)
-        prog.setAttributeBuffer(loc_uv, 0x1406, 8, 2, 16)
-        prog.release()
-        self.vao.release()
+        self.vbo.release()
         self._loc = {}
         self.prewarm_locations()
         return True
@@ -8658,47 +8721,136 @@ class _MixProgram:
 
     def draw(self, gl, tex_a, tex_b, w_a, w_b, uv_a, uv_b,
              flip_a, flip_b, black, width, height):
-        """Desenha a mistura no FBO atualmente ligado."""
+        """Desenha a mistura no FBO atualmente ligado.
+
+        v3.2.4 — desenho à prova de estado herdado. Evidência do
+        Alan: texturas dos lados com imagem (PGM 69% · PVW 46%),
+        composta 0%, FBOs COMPLETE, sem erro GL nomeado. Entre
+        um desenho e outro quem usa o contexto é o libmpv
+        (render dos decks), que NÃO promete restaurar o estado
+        GL — sampler object com filtro de mipmap ligado na unit
+        (textura sem mipmaps amostra PRETO, silencioso), draw
+        buffer em GL_NONE, alpha test/rasterizer discard/logic
+        op, VAO/atributos trocados: tudo isso apaga o quad sem
+        gerar erro. E o monitor PVW (contexto limpo, sem mpv)
+        também preto aponta p/ o estado capturado no VAO.
+        Correção: cada draw re-especifica TUDO — estado,
+        samplers, parâmetros das texturas-fonte, uniforms
+        (setUniformValue1i/1f explícitos) e atributos no VAO
+        padrão — e registra o resultado em self.diag (DIAG).
+        """
         self.ensure()
-        gl.glViewport(0, 0, max(1, int(width)), max(1, int(height)))
-        # Estado GL limpo (v3.2.2): o Qt/libmpv podem deixar
-        # scissor/depth/cull/color-mask ligados no contexto; um
-        # scissor herdado fora do quad apaga a imagem em TODOS os
-        # destinos (PGM/PVW/telão pretos com render contando).
-        gl.glDisable(0x0BE2)  # GL_BLEND: mistura é aritmética no shader
-        gl.glDisable(0x0C11)  # GL_SCISSOR_TEST
-        gl.glDisable(0x0B71)  # GL_DEPTH_TEST
-        gl.glDisable(0x0B90)  # GL_STENCIL_TEST
-        gl.glDisable(0x0B44)  # GL_CULL_FACE
-        try:
-            gl.glColorMask(True, True, True, True)
-        except Exception:
-            pass
         prog = self.program
-        prog.bind()
-        gl.glActiveTexture(0x84C0)  # GL_TEXTURE0
-        gl.glBindTexture(0x0DE1, int(tex_a or 0))  # GL_TEXTURE_2D
-        gl.glActiveTexture(0x84C1)  # GL_TEXTURE1
-        gl.glBindTexture(0x0DE1, int(tex_b or 0))
-        prog.setUniformValue(self._u("texA"), 0)
-        prog.setUniformValue(self._u("texB"), 1)
-        prog.setUniformValue(self._u("wA"), float(w_a))
-        prog.setUniformValue(self._u("wB"), float(w_b))
-        prog.setUniformValue(self._u("black"), float(black))
-        prog.setUniformValue(self._u("uvA"), float(uv_a[0]), float(uv_a[1]),
-                             float(uv_a[2]), float(uv_a[3]))
-        prog.setUniformValue(self._u("uvB"), float(uv_b[0]), float(uv_b[1]),
-                             float(uv_b[2]), float(uv_b[3]))
-        prog.setUniformValue(self._u("flipA"), float(flip_a))
-        prog.setUniformValue(self._u("flipB"), float(flip_b))
-        self.vao.bind()
+        vw = max(1, int(width))
+        vh = max(1, int(height))
+
+        def _try(fn, *args):
+            try:
+                fn(*args)
+            except Exception:
+                pass
+
+        # --- estado limpo (nada herdado do libmpv/Qt) ---
+        gl.glViewport(0, 0, vw, vh)
+        for cap in (0x0BE2,   # GL_BLEND (mistura é no shader)
+                    0x0C11,   # GL_SCISSOR_TEST
+                    0x0B71,   # GL_DEPTH_TEST
+                    0x0B90,   # GL_STENCIL_TEST
+                    0x0B44,   # GL_CULL_FACE
+                    0x0BC0,   # GL_ALPHA_TEST (compat)
+                    0x8C89,   # GL_RASTERIZER_DISCARD
+                    0x0BF2,   # GL_COLOR_LOGIC_OP (compat)
+                    0x8DB9):  # GL_FRAMEBUFFER_SRGB
+            _try(gl.glDisable, cap)
+        for i in range(4):    # GL_CLIP_DISTANCE0..3
+            _try(gl.glDisable, 0x3000 + i)
+        _try(gl.glColorMask, True, True, True, True)
+        _try(gl.glDepthMask, True)
+        _try(gl.glStencilMask, 0xFF)
+        _try(gl.glPolygonMode, 0x0408, 0x1B02)  # FRONT_AND_BACK, FILL
+        # destino é sempre FBO (mix ou do widget): attachment 0.
+        # Se o libmpv deixou draw buffer GL_NONE, o quad some
+        # sem erro — religar explicitamente.
+        if hasattr(gl, "glDrawBuffer"):
+            _try(gl.glDrawBuffer, 0x8CE0)   # GL_COLOR_ATTACHMENT0
+            _try(gl.glReadBuffer, 0x8CE0)
+        # sampler objects herdados sobrescrevem os parâmetros da
+        # textura: um com min-filter de mipmap torna a textura
+        # do FBO (sem mipmaps) incompleta → amostra preto.
+        if hasattr(gl, "glBindSampler"):
+            _try(gl.glBindSampler, 0, 0)
+            _try(gl.glBindSampler, 1, 0)
+        # VAO padrão: atributos re-especificados abaixo, sem
+        # depender de estado capturado (VAO não compartilha
+        # entre contextos e o mpv troca o VAO do contexto).
+        if hasattr(gl, "glBindVertexArray"):
+            _try(gl.glBindVertexArray, 0)
+
+        bound = prog.bind()
+        # --- texturas-fonte + parâmetros (completa = não preta) ---
+        for unit, tex in ((0x84C0, tex_a), (0x84C1, tex_b)):
+            gl.glActiveTexture(unit)
+            gl.glBindTexture(0x0DE1, int(tex or 0))  # GL_TEXTURE_2D
+            if tex:
+                _try(gl.glTexParameteri, 0x0DE1, 0x2801, 0x2601)
+                _try(gl.glTexParameteri, 0x0DE1, 0x2800, 0x2601)
+                _try(gl.glTexParameteri, 0x0DE1, 0x2802, 0x812F)
+                _try(gl.glTexParameteri, 0x0DE1, 0x2803, 0x812F)
+                _try(gl.glTexParameteri, 0x0DE1, 0x813C, 0)  # BASE_LEVEL
+                _try(gl.glTexParameteri, 0x0DE1, 0x813D, 0)  # MAX_LEVEL
+        # --- uniforms explícitos (1i/1f, sem ambiguidade) ---
+        prog.setUniformValue1i(self._u("texA"), 0)
+        prog.setUniformValue1i(self._u("texB"), 1)
+        prog.setUniformValue1f(self._u("wA"), float(w_a))
+        prog.setUniformValue1f(self._u("wB"), float(w_b))
+        prog.setUniformValue1f(self._u("black"), float(black))
+        prog.setUniformValue(self._u("uvA"), float(uv_a[0]),
+                             float(uv_a[1]), float(uv_a[2]),
+                             float(uv_a[3]))
+        prog.setUniformValue(self._u("uvB"), float(uv_b[0]),
+                             float(uv_b[1]), float(uv_b[2]),
+                             float(uv_b[3]))
+        prog.setUniformValue1f(self._u("flipA"), float(flip_a))
+        prog.setUniformValue1f(self._u("flipB"), float(flip_b))
+        # --- atributos re-especificados a cada desenho ---
+        self.vbo.bind()
+        prog.enableAttributeArray(self._loc_pos)
+        prog.setAttributeBuffer(self._loc_pos, 0x1406, 0, 2, 16)
+        prog.enableAttributeArray(self._loc_uv)
+        prog.setAttributeBuffer(self._loc_uv, 0x1406, 8, 2, 16)
         gl.glDrawArrays(0x0005, 0, 4)  # GL_TRIANGLE_STRIP
-        self.vao.release()
+        try:
+            err = int(gl.glGetError() or 0)
+        except Exception:
+            err = -1
+        prog.disableAttributeArray(self._loc_pos)
+        prog.disableAttributeArray(self._loc_uv)
+        self.vbo.release()
         gl.glActiveTexture(0x84C1)
         gl.glBindTexture(0x0DE1, 0)
         gl.glActiveTexture(0x84C0)
         gl.glBindTexture(0x0DE1, 0)
         prog.release()
+        self.last_draw = {
+            "bound": bool(bound), "linked": bool(prog.isLinked()),
+            "program": int(prog.programId() or 0),
+            "loc_pos": self._loc_pos, "loc_uv": self._loc_uv,
+            "tex_a": int(tex_a or 0), "tex_b": int(tex_b or 0),
+            "w_a": float(w_a), "w_b": float(w_b),
+            "black": float(black), "viewport": (vw, vh),
+            "gl_error": err,
+            "uniforms": {n: self._loc.get(n) for n in
+                         ("texA", "texB", "wA", "wB", "black",
+                          "uvA", "uvB", "flipA", "flipB")},
+        }
+        d = self.last_draw
+        self.diag = (
+            f"mix: prog {d['program']} linked={d['linked']} "
+            f"bind={d['bound']} attr pos={d['loc_pos']} "
+            f"uv={d['loc_uv']} texA={d['tex_a']} texB={d['tex_b']} "
+            f"wA={d['w_a']:.2f} wB={d['w_b']:.2f} "
+            f"black={d['black']:.2f} viewport={vw}x{vh} "
+            f"erro pós-draw={gl_error_name(err)}")
 
     def destroy(self):
         try:
@@ -8715,6 +8867,9 @@ class _MixProgram:
         self.vao = None
         self.vbo = None
         self._loc = {}
+        self._loc_pos = -1
+        self._loc_uv = -1
+        self.missing_uniforms = []
 
 
 if COMP_GL_OK:
@@ -8785,6 +8940,7 @@ if COMP_GL_OK:
             self.fbo_status = {}       # key -> "COMPLETE"/...
             self.probe_errors = {}     # key -> erro da sonda
             self.last_luminance = {}
+            self.mix_selftest = "autoteste mix: não rodou"
             self.max_interval_ms = 0.0
             self.max_interval_at = ""
             self._mpv_frame.connect(self._on_mpv_frame, Qt.QueuedConnection)
@@ -9108,14 +9264,15 @@ if COMP_GL_OK:
         def probe_luminance(self):
             """Luminância média amostral dos FBOs (DIAG).
 
-            v3.2.3: a sonda da v3.2.2 chamava glReadPixels com 6
-            argumentos, mas o PySide6 exige o ENDEREÇO do buffer
-            como 7º argumento e devolve None — TypeError engolido
-            e "não medido" em tudo no DIAG do Alan. Agora: buffer
-            ctypes + endereço, glReadBuffer explícito, erro GL
-            nomeado por FBO, fallback toImage() e still medido da
-            própria imagem. Falha nunca é muda: vai p/
-            self.probe_errors e aparece no DIAG.
+            v3.2.4: toImage() é o caminho principal e único. O
+            glReadPixels do PySide6 rejeita o endereço ctypes
+            como int ("wrong argument values") — na v3.2.3 cada
+            medição caía p/ toImage (que funcionou e provou
+            lados com imagem/composta preta), mas o erro repetido
+            com endereços diferentes inundava o DIAG e expulsava
+            os erros GL de verdade da lista. Agora: sem
+            glReadPixels, sem spam; probe_errors só em falha
+            real de medição e nunca vai p/ gl_errors.
             Devolve {"a": float|None, "b": ..., "mix": ...}.
             """
             out = {"a": None, "b": None, "mix": None}
@@ -9147,28 +9304,9 @@ if COMP_GL_OK:
                 self.probe_errors["geral"] = f"makeCurrent: {e}"
                 return out
             try:
-                ctx = self.context()
-                try:
-                    from PySide6.QtGui import QOpenGLContext as _QGLCtx
-                    current = _QGLCtx.currentContext()
-                except Exception:
-                    current = ctx
-                if ctx is None or current is None:
-                    self.probe_errors["geral"] = (
-                        "sem contexto GL corrente após makeCurrent")
-                    return out
-                gl = ctx.functions()
                 cw, ch = self._canvas
                 w = max(1, min(48, cw))
                 h = max(1, min(27, ch))
-                x = max(0, (cw - w) // 2)
-                y = max(0, (ch - h) // 2)
-                try:
-                    gl.glPixelStorei(0x0D05, 1)  # GL_PACK_ALIGNMENT
-                    gl.glPixelStorei(0x0CF2, 0)  # GL_PACK_ROW_LENGTH
-                except Exception:
-                    pass
-                self._check_gl_error("sonda: início")
                 for key in ("a", "b", "mix"):
                     if out.get(key) is not None:
                         continue          # still já medido
@@ -9177,47 +9315,20 @@ if COMP_GL_OK:
                         self.probe_errors[key] = "FBO inexistente"
                         continue
                     try:
-                        if not fbo.bind():
-                            self.probe_errors[key] = "fbo.bind() = False"
-                            continue
-                        try:
-                            gl.glReadBuffer(0x8CE0)  # COLOR_ATTACHMENT0
-                        except Exception:
-                            pass
-                        buf = (ctypes.c_ubyte * (w * h * 4))()
-                        gl.glReadPixels(x, y, w, h, 0x1908, 0x1401,
-                                        ctypes.addressof(buf))
-                        code = int(gl.glGetError() or 0)
-                        if code:
-                            raise RuntimeError(
-                                f"glReadPixels: {gl_error_name(code)}")
-                        out[key] = mean_luminance_rgba(bytes(buf))
+                        img = fbo.toImage()
+                        if img is None or img.isNull():
+                            raise RuntimeError("toImage nulo")
+                        img = img.convertToFormat(
+                            QImage.Format_RGBA8888)
+                        crop = img.copy(
+                            max(0, (img.width() - w) // 2),
+                            max(0, (img.height() - h) // 2), w, h)
+                        out[key] = mean_luminance_rgba(
+                            bytes(crop.constBits()))
                         if out[key] is None:
                             self.probe_errors[key] = "leitura vazia"
                     except Exception as e:
-                        # fallback: toImage do FBO (Qt lê por nós)
-                        try:
-                            img = fbo.toImage()
-                            if img is None or img.isNull():
-                                raise RuntimeError("toImage nulo")
-                            img = img.convertToFormat(
-                                QImage.Format_RGBA8888)
-                            crop = img.copy(
-                                max(0, (img.width() - w) // 2),
-                                max(0, (img.height() - h) // 2), w, h)
-                            out[key] = mean_luminance_rgba(
-                                bytes(crop.constBits()))
-                            self.probe_errors[key] = (
-                                f"glReadPixels falhou ({e}); "
-                                "medido via toImage")
-                        except Exception as e2:
-                            self.probe_errors[key] = (
-                                f"glReadPixels: {e}; toImage: {e2}")
-                try:
-                    gl.glBindFramebuffer(
-                        0x8D40, int(self.defaultFramebufferObject()))
-                except Exception:
-                    pass
+                        self.probe_errors[key] = f"toImage: {e}"
             except Exception as e:
                 self.probe_errors["geral"] = f"{type(e).__name__}: {e}"
             finally:
@@ -9226,8 +9337,6 @@ if COMP_GL_OK:
                 except Exception:
                     pass
             self.last_luminance = dict(out)
-            for k, v in self.probe_errors.items():
-                self._note_gl(f"sonda {k}: {v}")
             return out
 
         def side_uv(self, side):
@@ -9239,6 +9348,64 @@ if COMP_GL_OK:
             return (1.0, 1.0, 0.0, 0.0), 0.0
 
         # ---------- GL ----------
+        def _mix_selftest(self):
+            """Prova do passe de mistura com cores conhecidas (v3.2.4).
+
+            Limpa A=vermelho, B=verde, mistura wA=1 e wB=1 p/ o
+            FBO mix e mede a luminância. Se o autoteste passa
+            mas a composta real fica preta, o culpado é estado
+            herdado do libmpv entre desenhos; se falha, é o
+            próprio draw/shader/atributos nesta GPU. Resultado
+            vai p/ o DIAG (self.mix_selftest). Os renders reais
+            dos decks sobrescrevem A/B/mix no primeiro paint.
+            """
+            try:
+                try:
+                    gl = self.context().extraFunctions()
+                except Exception:
+                    gl = self.context().functions()
+                cw, ch = self._canvas
+                for key, col in (("a", (1.0, 0.0, 0.0)),
+                                 ("b", (0.0, 1.0, 0.0)),
+                                 ("mix", (0.0, 0.0, 0.0))):
+                    fbo = self._fbo.get(key)
+                    if fbo is None or not fbo.bind():
+                        raise RuntimeError(f"FBO {key} não ligou")
+                    gl.glViewport(0, 0, cw, ch)
+                    gl.glClearColor(col[0], col[1], col[2], 1.0)
+                    gl.glClear(0x4000)
+                    fbo.release()
+                vals = {}
+                for label, w_a, w_b in (("wA=1", 1.0, 0.0),
+                                        ("wB=1", 0.0, 1.0)):
+                    mix_fbo = self._fbo["mix"]
+                    mix_fbo.bind()
+                    self._mix.draw(
+                        gl, int(self._fbo["a"].texture()),
+                        int(self._fbo["b"].texture()), w_a, w_b,
+                        (1.0, 1.0, 0.0, 0.0), (1.0, 1.0, 0.0, 0.0),
+                        0.0, 0.0, 0.0, cw, ch)
+                    mix_fbo.release()
+                    img = mix_fbo.toImage().convertToFormat(
+                        QImage.Format_RGBA8888)
+                    vals[label] = mean_luminance_rgba(
+                        bytes(img.constBits()))
+                ok = all(v is not None and v > 0.05
+                         for v in vals.values())
+                txt = " · ".join(
+                    f"{k} luminância "
+                    f"{'?' if v is None else format(v * 100, '.0f') + '%'}"
+                    for k, v in vals.items())
+                self.mix_selftest = (
+                    f"autoteste mix: {'OK' if ok else 'FALHOU'} ({txt})")
+                if not ok:
+                    self._note_gl(self.mix_selftest
+                                  + " · " + self._mix.diag)
+                self._force_render = {"a": True, "b": True}
+            except Exception as e:
+                self.mix_selftest = f"autoteste mix: erro {e}"
+                self._note_gl(self.mix_selftest)
+
         def initializeGL(self):
             try:
                 ctx = self.context()
@@ -9248,8 +9415,9 @@ if COMP_GL_OK:
                     ctx.aboutToBeDestroyed.connect(self._on_context_destroyed)
                 except Exception:
                     pass
-                self._mix.ensure()          # shader+VAO+VBO+uniforms
+                self._mix.ensure()          # shader+VBO+uniforms
                 self._make_fbos(self._canvas)   # FBOs A/B/mix
+                self._mix_selftest()        # prova do passe de mix
                 self._ensure_render_contexts()  # contextos dos 2 decks
                 for side in ("a", "b"):     # stills pendentes já sobem
                     self._upload_still(side)
@@ -9374,12 +9542,15 @@ if COMP_GL_OK:
                         name = name.decode("utf-8", "ignore")
                     addr = int(glctx.getProcAddress(name) or 0)
                     if not addr and name not in self.proc_missing:
-                        # função que o libmpv pediu e o Qt não deu:
-                        # render pode sair preto sem erro fatal
+                        # v3.2.4: informativo, não erro. O libmpv
+                        # sonda funções opcionais (glGetnTexImage,
+                        # glGetnUniformdv, glMultiDrawArraysIndirect
+                        # Count...) que o Qt não expõe; ele segue sem
+                        # elas — os lados renderizam imagem, prova
+                        # no DIAG. Fica na lista do DIAG, sem poluir
+                        # gl_errors nem o compositor.log.
                         self.proc_missing.append(str(name))
                         del self.proc_missing[:-40]
-                        self._note_gl(
-                            f"getProcAddress NULL: {name}")
                     return addr
                 except Exception as e:
                     self._note_gl(f"getProcAddress {name!r}: {e}")
@@ -9598,7 +9769,12 @@ if COMP_GL_OK:
             self.presented.emit()
 
         def _paint(self):
-            gl = self.context().functions()
+            # extraFunctions: superset c/ glDrawBuffer/glBindSampler/
+            # glBindVertexArray p/ o reset de estado do mix (v3.2.4)
+            try:
+                gl = self.context().extraFunctions()
+            except Exception:
+                gl = self.context().functions()
             if self._pending_canvas is not None:
                 self._make_fbos(self._pending_canvas)
                 self._pending_canvas = None
@@ -9708,7 +9884,10 @@ if COMP_GL_OK:
 
         def paintGL(self):
             try:
-                gl = self.context().functions()
+                try:
+                    gl = self.context().extraFunctions()
+                except Exception:
+                    gl = self.context().functions()
                 # Desenha no FBO do próprio widget (nunca no 0):
                 # mesmo cuidado do CompositorWidget (v3.2.2).
                 gl.glBindFramebuffer(
@@ -17682,12 +17861,21 @@ class StudioWindow(QMainWindow):
                     "FBOs: " + " · ".join(
                         f"{k}={fbo_st.get(k, '?')}"
                         for k in ("a", "b", "mix")))
+            # prova do passe de mistura (v3.2.4): autoteste com
+            # cores conhecidas + último desenho real do mix
+            lines.append(getattr(comp, "mix_selftest",
+                                 "autoteste mix: não rodou"))
+            lines.append(getattr(getattr(comp, "_mix", None), "diag",
+                                 "mix: sem diagnóstico"))
             if getattr(comp, "proc_missing", None):
-                lines.append("getProcAddress NULL p/ libmpv: "
-                             + ", ".join(comp.proc_missing[:12]))
+                lines.append(
+                    "getProcAddress NULL p/ libmpv (informativo, "
+                    "funções opcionais): "
+                    + ", ".join(comp.proc_missing[:12]))
             if getattr(comp, "gl_errors", None):
-                lines.append("Erros GL: "
-                             + " | ".join(comp.gl_errors[-6:]))
+                # deduplicado, ordem preservada (v3.2.4)
+                uniq = list(dict.fromkeys(comp.gl_errors))
+                lines.append("Erros GL: " + " | ".join(uniq[-6:]))
             else:
                 lines.append("Erros GL: nenhum registrado")
         else:
@@ -18243,8 +18431,9 @@ class StudioWindow(QMainWindow):
         self.transition_target_path = None
 
     def _black_watchdog_tick(self, comp):
-        """Cai p/ o clássico se o compositor mostrar preto total
-        com vídeos tocando (v3.2.3). Nunca sem imagem no ar."""
+        """Cai p/ o clássico se a composta ficar preta com imagem
+        nos lados (v3.2.4) ou preto total nos dois decks tocando
+        (v3.2.3). Nunca sem imagem no ar."""
         if not comp._gl_ready or comp._failed:
             return
         now = time.time()
@@ -18267,7 +18456,10 @@ class StudioWindow(QMainWindow):
         blocked = bool(self._comp_transition
                        or float(getattr(comp, "black", 0.0) or 0.0) > 0.01
                        or comp.has_still("a") or comp.has_still("b"))
-        if not (playing_a and playing_b) or blocked:
+        # v3.2.4: basta UM deck tocando (caso do Alan: PGM
+        # tocando com imagem, PVW pausado, composta preta). A
+        # lógica de falso positivo mora no BlackWatchdog.
+        if not (playing_a or playing_b) or blocked:
             wd.feed(now * 1000.0, None, None, None,
                     playing_a, playing_b, blocked=True)
             return
@@ -18324,8 +18516,8 @@ class StudioWindow(QMainWindow):
             self._pvw_live_tick()
         except Exception:
             pass
-        # Rede anti-preto (v3.2.3): sonda a cada ~500 ms; só com
-        # vídeo tocando nos DOIS decks, fora de transição/FTB.
+        # Rede anti-preto (v3.2.4): sonda a cada ~500 ms com
+        # qualquer deck tocando, fora de transição/FTB/still.
         try:
             self._black_watchdog_tick(comp)
         except Exception as e:
