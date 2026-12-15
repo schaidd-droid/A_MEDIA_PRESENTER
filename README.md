@@ -46,12 +46,20 @@ eventos, não é um produto comercial acabado.
   para o TAKE não engasgar nos primeiros quadros. Pausar o PVW
   manualmente continua valendo; desliga com `"pvw_vivo": false`
   em `"operador"` no `config.json`.
+- **Fade sem demora/desbotamento** (v3.2.0): a barra Fade nunca
+  fica em zero (mínimo 100 ms; config antiga com 0 volta p/ 500 ms
+  ao abrir, com a UI mostrando o valor real). Os dois lados do
+  compositor ficam sempre quentes, o relógio do fade começa no
+  primeiro quadro apresentado e o TAKE não mistura para textura
+  fria/preta. Fallback p/ o caminho clássico nunca é silencioso:
+  aviso persistente na barra de status com o motivo.
 - **Diagnóstico do fade** (botão **DIAG** no topo): motor ativo ou
-  fallback (e o motivo), hwdec de cada deck, render ms/frame,
-  quadros apresentados/perdidos e os intervalos entre quadros da
-  última transição (mín/média/máx + atrasados) — fotografável.
-  Cada transição também é registrada em
-  `Documentos/A_Media_Presenter/transicoes.log`.
+  fallback (e o motivo, com botão p/ tentar o compositor de novo),
+  hwdec de cada deck, render ms/frame, duração configurada ×
+  efetiva, clique→primeiro quadro, tempo total e os intervalos
+  dos 10 primeiros quadros da última transição — fotografável e
+  copiável. Logs em `Documentos/A_Media_Presenter/transicoes.log`
+  e `compositor.log`.
 - **Assistente de IA local** opcional (Ollama).
 - Medidores de áudio (VU), projetos salvos em JSON e autosave de emergência.
 - **Configurações do operador persistem** entre aberturas (modo e duração

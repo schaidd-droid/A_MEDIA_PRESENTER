@@ -3,6 +3,42 @@
 A Media Presenter
 Studio de mídia com MPV (PVW | Controles | PGM | TELÃO)
 
+v3.2.0 — Fade sem demora de 2–3 s nem perda de cor no início:
+- ITEM Nº 1 (evidência do Alan: "barra de fade está em zero"):
+  o slider permitia 0 e a persistência salvava/restaurava o 0.
+  FADE/DIP agora nunca tem duração 0: slider mínimo 100 ms,
+  config salva 0/inválida migra p/ 500 ms ao abrir (UI mostra o
+  valor real), e todos os caminhos clampam a duração efetiva.
+  DIAG/log registram duração configurada × efetivamente usada.
+- Causa provável do sintoma (demora + vídeo que sai desbotando):
+  o aquecimento do PVW bloqueava a GUI por até ~2 s e PAUSAVA o
+  PVW vivo (que nunca religava); no TAKE o PVW acordava com
+  seek+play e a mistura ia para uma textura ainda preta/fria —
+  o vídeo que sai escurecia/perdia a cor até o outro assumir.
+  warm_buffer agora é não-bloqueante e nunca pausa; o PVW vivo
+  religa sozinho se algo o pausar (pausa manual continua valendo).
+- Compositor permanente de verdade: os dois lados renderizam
+  sempre (meia taxa em repouso p/ lado pausado, nunca frio),
+  FBOs/shader/uniforms pré-alocados, still sobe p/ textura ao
+  carregar, e o relógio do fade só começa no primeiro quadro
+  composto APRESENTADO (t=0 garantido; setup não adianta o t).
+- TAKE espera o lado PVW estar quente/renderizado antes de o
+  relógio andar (teto curto, registrado no DIAG) — nada de
+  misturar para preto. Áudio do PVW fica com a cadeia ligada em
+  volume 0 (sem mute que desliga/reabre a saída no TAKE).
+- Trabalho pesado fora do fade: VU, badges de Inputs, autosave
+  e leitura de hwdec pausam durante a transição; progresso/UI
+  do fade só depois de desenhar o quadro.
+- Fallback nunca silencioso: aviso persistente na barra de
+  status com o motivo, erro GL/libmpv em
+  Documentos/A_Media_Presenter/compositor.log e botão no DIAG
+  p/ tentar o compositor de novo. DIAG/log mostram motor no
+  TAKE, duração configurada/exibida, clique→1º quadro, tempo
+  total e os intervalos dos 10 primeiros quadros.
+- Caminho clássico: cortina preta com opacidade corrigida
+  (estava invertida = preto/desbotamento no início) e pré-buffer
+  do fader clássico sem esperar 900 ms à toa.
+
 v3.1.0 — Presenter solo + fade sem engasgos:
 - Removidos os programas embutidos Cronômetro e Download
   (páginas independentes e payloads): só o Studio Presenter.
@@ -89,7 +125,7 @@ v2.0.0 — Fader de transição estilo vMix/OBS:
   oculta --versao.
 """
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 
 import os
 import sys
@@ -5242,6 +5278,8 @@ class MPVDeck:
         # MpvRenderContext. O resto da API é idêntico.
         self.render_api = bool(render_api)
         self._volume = 100.0
+        self._output_volume = None   # volume real mandado ao mpv
+        self._last_seek_mono = 0.0   # p/ diagnóstico (seek perto do TAKE)
         self._user_muted = bool(muted)
         self._released = False
         self._load_gen = 0
@@ -5317,15 +5355,31 @@ class MPVDeck:
             self.player = None
 
     def _apply_audio_state(self):
+        # v3.2.0: silêncio é VOLUME 0, nunca mute=True. O mute do mpv
+        # pode desligar/reabrir a cadeia de saída (WASAPI); desmutar
+        # no clique do TAKE custava dezenas/centenas de ms e travava
+        # o início do fade. Com volume 0 a cadeia fica quente e a
+        # rampa do crossfade é só volume, como no OBS.
         if not self._ok() or self.no_audio:
             return
         try:
-            if self._user_muted:
-                self.player.mute = True
-                self.player.volume = 0
-            else:
-                self.player.mute = False
-                self.player.volume = float(self._volume)
+            self.player.mute = False
+            vol = 0.0 if self._user_muted else float(self._volume)
+            self.player.volume = vol
+            self._output_volume = vol
+        except Exception as e:
+            print("[deck volume]", e)
+
+    def set_output_volume(self, v):
+        """Volume real de saída (rampa do fader), sem mexer no mute
+        do operador nem no volume configurado do deck."""
+        vol = max(0.0, min(100.0, float(v)))
+        self._output_volume = vol
+        if self.no_audio or not self._ok():
+            return
+        try:
+            self.player.mute = False
+            self.player.volume = vol
         except Exception as e:
             print("[deck volume]", e)
 
@@ -5754,14 +5808,20 @@ class MPVDeck:
 
 
     def warm_buffer(self, min_secs=2.0, timeout_ms=3000):
-        """Pré-aquece demuxer/cache (arquivos grandes) sem tocar no sync TELÃO.
+        """Pede readahead ao demuxer SEM bloquear e SEM pausar.
 
-        Retorna True se o cache já parece suficiente ou após espera curta.
+        v3.2.0: a versão antiga esperava até 1,8–2,2 s na thread da
+        GUI (processEvents + sleep), pausava o deck e chamava
+        show_first_frame — matava o PVW vivo logo após o load e o
+        TAKE seguinte acordava o decoder com seek+play (demora de
+        2–3 s + mistura para textura fria/preta = perda de cor).
+        Agora só ajusta as opções e volta já; quem mantém o PVW
+        quente é ele tocando vivo (vMix), não uma espera na GUI.
+        timeout_ms é aceito por compatibilidade e ignorado.
         """
         if not self._ok():
             return False
         try:
-            # força readahead agressivo neste load
             for key, val in (
                 ("demuxer-readahead-secs", float(min_secs) + 1.0),
                 ("cache-secs", max(8.0, float(min_secs) * 3)),
@@ -5775,39 +5835,6 @@ class MPVDeck:
                         pass
         except Exception:
             pass
-        try:
-            # pausado + decode de 1º frame ajuda a encher o pipeline
-            self.player.pause = True
-        except Exception:
-            pass
-        try:
-            if hasattr(self, "show_first_frame"):
-                self.show_first_frame(at_ms=0)
-        except Exception:
-            pass
-        # espera ativa curta pelo cache (não trava UI por muito tempo)
-        try:
-            import time as _t
-            t0 = _t.time()
-            deadline = t0 + max(0.2, float(timeout_ms) / 1000.0)
-            while _t.time() < deadline:
-                dur = 0.0
-                try:
-                    dur = float(self.player["demuxer-cache-duration"] or 0)
-                except Exception:
-                    try:
-                        dur = float(getattr(self.player, "demuxer_cache_duration", 0) or 0)
-                    except Exception:
-                        dur = 0.0
-                if dur >= float(min_secs) * 0.6:
-                    return True
-                try:
-                    QApplication.processEvents()
-                except Exception:
-                    pass
-                _t.sleep(0.04)
-        except Exception:
-            pass
         return True
 
     def show_first_frame(self, at_ms=0):
@@ -5817,7 +5844,7 @@ class MPVDeck:
         try:
             ms = max(0, int(at_ms or 0))
             try:
-                self.player.mute = True
+                self.set_output_volume(0)
             except Exception as e:
                 log_rate_limited("MPVDeck.show_first_frame", e)
             try:
@@ -5848,11 +5875,7 @@ class MPVDeck:
         if self.no_audio or not self._ok():
             return
         if not self._user_muted:
-            try:
-                self.player.volume = self._volume
-                self.player.mute = False
-            except Exception as e:
-                print("[deck volume]", e)
+            self.set_output_volume(self._volume)
 
     def set_muted(self, muted):
         self._user_muted = bool(muted)
@@ -5928,6 +5951,7 @@ class MPVDeck:
         """
         if not self._ok():
             return
+        self._last_seek_mono = time.monotonic()
         try:
             sec = max(0.0, float(ms) / 1000.0)
             leng = 0.0
@@ -6621,6 +6645,20 @@ class SafeFadeController:
             return None
 
     @staticmethod
+    def curtain_opacity(p):
+        """Opacidade da cortina PRETA: 0→1 (fecha), troca, 1→0 (abre).
+
+        v3.2.0: a fórmula antiga era invertida (1-ease nas duas
+        metades): a cortina nascia preta cheia, abria sobre o vídeo
+        que sai e saltava p/ preto no meio — percebido como o vídeo
+        perdendo a cor/escurecendo antes da troca.
+        """
+        p = max(0.0, min(1.0, float(p)))
+        if p < 0.5:
+            return SafeFadeController._ease(p * 2.0)
+        return 1.0 - SafeFadeController._ease((p - 0.5) * 2.0)
+
+    @staticmethod
     def _ease(t):
         """Smoothstep: aceleração e desaceleração sem degraus no início/fim."""
         t = max(0.0, min(1.0, float(t)))
@@ -6700,9 +6738,7 @@ class SafeFadeController:
         p = max(0.0, min(1.0, p))
 
         # Fecha a cortina até preto, troca no centro e abre suavemente.
-        close_p = self._ease(p * 2.0) if p < 0.5 else 1.0
-        open_p = self._ease((p - 0.5) * 2.0) if p >= 0.5 else 0.0
-        opacity = (1.0 - close_p) if p < 0.5 else (1.0 - open_p)
+        opacity = self.curtain_opacity(p)
         for widget, ov in list(self._overlay_targets):
             try:
                 # cortina acompanha mover/redimensionar a janela
@@ -7965,10 +8001,23 @@ class GpuFaderEngine(QObject):
                 return False
         return True
 
+    def _sources_first_frames_ready(self):
+        """Primeiros quadros dos dois lados já decodificados?"""
+        for src in (self._src_out, self._src_in):
+            if src is None or not src.wait_ready(0):
+                return False
+        return True
+
     def _tick(self):
         try:
             if self.state == "preparing":
                 if self._sources_prebuffered():
+                    self._begin_running()
+                elif (self._prepare_clock.elapsed() > 450
+                        and self._sources_first_frames_ready()):
+                    # v3.2.0: não segurar o TAKE até 900 ms esperando
+                    # buffer cheio se já há quadro p/ mostrar; o
+                    # overlay continua decodificando durante o fade.
                     self._begin_running()
                 elif self._prepare_clock.elapsed() > FADER_PREPARE_TIMEOUT_MS:
                     print("[fader] prepare timeout; fallback p/ caminho antigo")
@@ -8064,6 +8113,27 @@ class GpuFaderEngine(QObject):
 # igual a vídeo. Qualquer falha → fallback total p/ v2.1.0.
 # ============================================================
 
+FADE_MIN_MS = 100
+FADE_DEFAULT_MS = 500
+FADE_MAX_MS = 1000
+
+
+def sanitize_fade_ms(value, default=FADE_DEFAULT_MS):
+    """Duração de FADE/DIP válida ou padrão (puro/testável).
+
+    0, negativo, vazio ou lixo → padrão 500 ms (migração de config
+    antiga que salvou a barra em zero). Valor válido é clampado
+    p/ [100, 1000] ms — o mesmo intervalo que a UI mostra.
+    """
+    try:
+        v = int(round(float(value)))
+    except Exception:
+        return int(default)
+    if v <= 0:
+        return int(default)
+    return max(FADE_MIN_MS, min(FADE_MAX_MS, v))
+
+
 def comp_canvas_size(widget_w, widget_h, dpr=1.0):
     """Tamanho do canvas 16:9 do compositor (texturas dos lados).
 
@@ -8129,12 +8199,39 @@ def format_interval_summary(summary):
             f"1.5-2.5x:{h.get('1.5-2.5x', 0)} >2.5x:{h.get('>2.5x', 0)}")
 
 
+def first_frames_summary(intervals_ms, ideal_ms=16.7, count=10):
+    """Intervalos dos primeiros quadros da transição (onde mora o
+    sintoma 'engasga/perde a cor no começo'). Puro/testável."""
+    vals = [round(float(v), 1) for v in (intervals_ms or [])
+            if v and float(v) > 0][:int(count)]
+    ideal = float(ideal_ms or 16.7)
+    if ideal <= 0:
+        ideal = 16.7
+    late = sum(1 for v in vals if v > 1.5 * ideal)
+    return {"first": vals, "first_late": late,
+            "first_max_ms": max(vals) if vals else 0.0}
+
+
+def format_first_frames(summary):
+    if not summary or not summary.get("first"):
+        return "primeiros quadros: sem medição"
+    vals = "/".join(f"{v:.0f}" for v in summary["first"])
+    return (f"primeiros {len(summary['first'])} intervalos (ms): {vals} · "
+            f"atrasados no início {summary.get('first_late', 0)}")
+
+
 class CompositorTransition:
     """Máquina de estados pura do t do compositor (testável).
 
-    Estados: idle | auto | manual | completing | returning.
-    O relógio é injetado (ms monotônicos) — t nunca vem de
-    contagem de frames, igual ao loop de apresentação do OBS.
+    Estados: idle | armed | auto | manual | completing |
+    returning. O relógio é injetado (ms monotônicos) — t nunca
+    vem de contagem de frames, igual ao loop do OBS.
+    v3.2.0: start_auto/release entram em "armed" com t congelado;
+    o relógio só começa em mark_presented() — o primeiro quadro
+    composto realmente apresentado (frameSwapped). Assim o custo
+    de setup do clique (áudio, labels, primeiro render do PVW)
+    não adianta o t nem rouba o começo do fade: o primeiro quadro
+    que o olho vê é t=0 (ou o t da mão, no release manual).
     tick() devolve (t, evento) com evento em
     None | "completed" | "returned".
     """
@@ -8148,16 +8245,22 @@ class CompositorTransition:
         self._from = 0.0      # t no início da animação
         self._to = 1.0        # destino da animação
         self._anim_ms = 500.0
+        self._pending_state = None   # auto|completing|returning (armed)
+        self.armed_at_ms = None
 
     @property
     def active(self):
         return self.state != "idle"
 
     def _clamp_dur(self, duration_ms):
+        # FADE/DIP nunca 0: mínimo 100 ms em qualquer caminho
         try:
-            return max(50.0, min(5000.0, float(duration_ms or 500)))
+            v = float(duration_ms or 0)
         except Exception:
             return 500.0
+        if v <= 0:
+            return 500.0
+        return max(100.0, min(5000.0, v))
 
     def start_auto(self, mode, duration_ms, now_ms):
         self.mode = str(mode or "FADE").upper()
@@ -8167,7 +8270,23 @@ class CompositorTransition:
         # duração proporcional ao que falta (pegar no meio não acelera)
         self._anim_ms = max(30.0, self._duration_ms * (1.0 - self.t))
         self._t0 = float(now_ms)
-        self.state = "auto"
+        self.armed_at_ms = float(now_ms)
+        self._pending_state = "auto"
+        self.state = "armed"
+
+    def mark_presented(self, now_ms):
+        """Primeiro quadro composto apresentado: relógio começa aqui."""
+        if self.state != "armed":
+            return False
+        self._t0 = float(now_ms)
+        self.state = self._pending_state or "auto"
+        self._pending_state = None
+        self.armed_at_ms = None
+        return True
+
+    @property
+    def armed(self):
+        return self.state == "armed"
 
     def start_manual(self, mode):
         self.mode = str(mode or "FADE").upper()
@@ -8180,8 +8299,10 @@ class CompositorTransition:
 
     def grab_manual(self):
         """Mão assume no meio do TAKE automático (t congela onde está)."""
-        if self.state in ("auto", "completing", "returning"):
+        if self.state in ("armed", "auto", "completing", "returning"):
             self.state = "manual"
+            self._pending_state = None
+            self.armed_at_ms = None
         return self.t
 
     def release(self, now_ms, duration_ms=None):
@@ -8193,12 +8314,14 @@ class CompositorTransition:
         if self.t >= 0.5:
             self._from, self._to = self.t, 1.0
             self._anim_ms = max(30.0, dur * (1.0 - self.t))
-            self.state = "completing"
+            self._pending_state = "completing"
         else:
             self._from, self._to = self.t, 0.0
             self._anim_ms = max(30.0, dur * self.t)
-            self.state = "returning"
+            self._pending_state = "returning"
         self._t0 = float(now_ms)
+        self.armed_at_ms = float(now_ms)
+        self.state = "armed"
         return self.state
 
     def finish_now(self):
@@ -8207,6 +8330,8 @@ class CompositorTransition:
             return None
         self.t = 1.0
         self.state = "idle"
+        self._pending_state = None
+        self.armed_at_ms = None
         return "completed"
 
     def cancel(self):
@@ -8214,13 +8339,21 @@ class CompositorTransition:
         was = self.state
         self.t = 0.0
         self.state = "idle"
+        self._pending_state = None
+        self.armed_at_ms = None
         return "returned" if was != "idle" else None
 
     def reset(self):
         self.t = 0.0
         self.state = "idle"
+        self._pending_state = None
+        self.armed_at_ms = None
 
     def tick(self, now_ms):
+        if self.state == "armed":
+            # t congelado até o primeiro quadro apresentado
+            self.t = self._from
+            return self.t, None
         if self.state in ("auto", "completing", "returning"):
             k = (float(now_ms) - self._t0) / max(1.0, self._anim_ms)
             if k >= 1.0:
@@ -8328,7 +8461,17 @@ class _MixProgram:
         prog.release()
         self.vao.release()
         self._loc = {}
+        self.prewarm_locations()
         return True
+
+    def prewarm_locations(self):
+        """Resolve os uniform locations já na inicialização (v3.2.0:
+        nada de alocação/lookup preguiçoso no primeiro TAKE)."""
+        if self.program is None:
+            return
+        for name in ("texA", "texB", "wA", "wB", "black",
+                     "uvA", "uvB", "flipA", "flipB"):
+            self._u(name)
 
     def _u(self, name):
         loc = self._loc.get(name)
@@ -8434,12 +8577,32 @@ if COMP_GL_OK:
             self._diag_meta = {}
             self.last_transition_diag = None
             self._swap_intervals = collections.deque(maxlen=600)
+            # v3.2.0: os dois lados sempre quentes + diag do início
+            self._paint_seq = 0
+            self._side_render_count = {"a": 0, "b": 0}
+            self._side_last_render_ms = {"a": None, "b": None}
+            self._side_media_key = {"a": None, "b": None}
+            self._diag_context = {}
+            self._diag_last_swap_ms = None
+            self._await_b_warm = False
+            self._b_ready_to_start = True
+            self._gl_info = ""
             self._mpv_frame.connect(self._on_mpv_frame, Qt.QueuedConnection)
             self.frameSwapped.connect(self._on_frame_swapped)
+            # Meia taxa em repouso: mesmo com tudo pausado/still, o
+            # compositor apresenta ~30x/s e re-renderiza o lado sem
+            # quadro novo — caminho hwdec→GL nunca esfria e o TAKE
+            # não paga alocação/upload no primeiro quadro.
+            self._warm_timer = QTimer(self)
+            self._warm_timer.setTimerType(Qt.PreciseTimer)
+            self._warm_timer.setInterval(33)
+            self._warm_timer.timeout.connect(self._on_warm_tick)
 
         # ---------- API p/ o Studio ----------
         def attach_decks(self, pgm_deck, pvw_deck):
             self._decks = {"a": pgm_deck, "b": pvw_deck}
+            self._force_render = {"a": True, "b": True}
+            self._side_media_key = {"a": None, "b": None}
             if self._gl_ready:
                 self.makeCurrent()
                 try:
@@ -8460,9 +8623,52 @@ if COMP_GL_OK:
             self._still_tex["a"], self._still_tex["b"] = (
                 self._still_tex["b"], self._still_tex["a"])
             self._force_render = {"a": True, "b": True}
+            self._side_media_key["a"], self._side_media_key["b"] = (
+                self._side_media_key["b"], self._side_media_key["a"])
+            self._side_last_render_ms["a"], self._side_last_render_ms["b"] = (
+                self._side_last_render_ms["b"], self._side_last_render_ms["a"])
             self.transition.reset()
             self._last_t = 0.0
             self.request_present()
+
+        def note_media_changed(self, side):
+            """Mídia do lado trocou: força render já (antes do TAKE)."""
+            if side in self._force_render:
+                self._force_render[side] = True
+                self._side_media_key[side] = None
+            self.request_present()
+
+        def sync_media_keys(self):
+            """Detecta troca de mídia nos decks (housekeeping 80 ms)
+            e força o render do lado novo fora do caminho do TAKE."""
+            changed = False
+            for side in ("a", "b"):
+                deck = self._decks.get(side)
+                key = (id(deck), getattr(deck, "media_path", None)) \
+                    if deck is not None else None
+                if key != self._side_media_key.get(side):
+                    self._side_media_key[side] = key
+                    if key is not None and key[1]:
+                        self._force_render[side] = True
+                        changed = True
+            if changed:
+                self.request_present()
+            return changed
+
+        def side_warm(self, side, max_age_ms=250.0):
+            """Lado renderizado há pouco (ou still já em textura)?"""
+            if self._stills.get(side) is not None:
+                return self._still_tex.get(side) is not None
+            last = self._side_last_render_ms.get(side)
+            if last is None:
+                return False
+            return (self._now_ms() - float(last)) <= float(max_age_ms)
+
+        def side_render_age_ms(self, side):
+            last = self._side_last_render_ms.get(side)
+            if last is None:
+                return None
+            return int(self._now_ms() - float(last))
 
         def set_still(self, side, qimage, aspect=None, stretch=False):
             if qimage is None or qimage.isNull():
@@ -8473,6 +8679,14 @@ if COMP_GL_OK:
                 asp = aspect or (img.width() / max(1, img.height()))
                 self._stills[side] = (img, float(asp), bool(stretch))
                 self._still_pending[side] = self._stills[side]
+                # v3.2.0: sobe p/ textura já no load, não no TAKE
+                if self._gl_ready and not self._failed:
+                    try:
+                        self.makeCurrent()
+                        self._upload_still(side)
+                        self.doneCurrent()
+                    except Exception as e:
+                        print("[compositor] still upload:", e)
             self.request_present()
 
         def clear_still(self, side):
@@ -8494,6 +8708,21 @@ if COMP_GL_OK:
             if self.isVisible() and not self._failed:
                 self.update()
 
+        def _on_warm_tick(self):
+            if self._failed or not self._gl_ready:
+                return
+            if self.transition.active or self._continuous:
+                return  # vsync já manda nesses casos
+            has_media = any(
+                self._stills.get(side) is not None
+                or getattr(self._decks.get(side), "media_path", None)
+                for side in ("a", "b"))
+            if has_media:
+                self.request_present()
+
+        def set_diag_context(self, ctx):
+            self._diag_context = dict(ctx or {})
+
         # ---------- diagnóstico de pacing (v3.1.0) ----------
         def ideal_interval_ms(self):
             try:
@@ -8507,6 +8736,8 @@ if COMP_GL_OK:
 
         def _diag_begin(self, mode, duration_ms, manual=False):
             self._diag_capture = []
+            self._diag_last_swap_ms = None
+            ctx = dict(getattr(self, "_diag_context", {}) or {})
             self._diag_meta = {
                 "mode": str(mode or "FADE").upper(),
                 "duration_ms": int(duration_ms or 0),
@@ -8514,7 +8745,15 @@ if COMP_GL_OK:
                 "presented0": int(self.stats.get("presented") or 0),
                 "missed0": int(self.stats.get("missed") or 0),
                 "t0": self._now_ms(),
+                "engine": "compositor",
+                "pvw_warm": bool(self.side_warm("b")),
+                "pvw_render_age_ms": self.side_render_age_ms("b"),
+                "pgm_render_age_ms": self.side_render_age_ms("a"),
+                "first_presented_ms": None,
+                "b_wait_ms": None,
+                "b_timeout": False,
             }
+            self._diag_meta.update(ctx)
 
         def _diag_end(self, completed):
             cap, meta = self._diag_capture, self._diag_meta
@@ -8522,6 +8761,7 @@ if COMP_GL_OK:
             if cap is None:
                 return
             summary = frame_interval_summary(cap, self.ideal_interval_ms())
+            summary.update(first_frames_summary(cap, self.ideal_interval_ms()))
             summary.update({
                 "mode": meta.get("mode", "FADE"),
                 "duration_ms": meta.get("duration_ms", 0),
@@ -8534,6 +8774,16 @@ if COMP_GL_OK:
                           - int(meta.get("missed0") or 0),
                 "render_ms": float(self.stats.get("render_ms") or 0.0),
                 "canvas": tuple(self._canvas),
+                "engine": meta.get("engine", "compositor"),
+                "configured_ms": meta.get("configured_ms"),
+                "displayed_ms": meta.get("displayed_ms"),
+                "pvw_warm": meta.get("pvw_warm"),
+                "pvw_render_age_ms": meta.get("pvw_render_age_ms"),
+                "pgm_render_age_ms": meta.get("pgm_render_age_ms"),
+                "pvw_seek_age_ms": meta.get("pvw_seek_age_ms"),
+                "first_presented_ms": meta.get("first_presented_ms"),
+                "b_wait_ms": meta.get("b_wait_ms"),
+                "b_timeout": meta.get("b_timeout", False),
             })
             self.last_transition_diag = summary
 
@@ -8541,14 +8791,34 @@ if COMP_GL_OK:
         def _now_ms(self):
             return float(self._clock.elapsed())
 
+        def _arm_watchdog(self):
+            # Se nenhum quadro for apresentado (widget oculto/GL
+            # travado), o relógio começa mesmo assim após 750 ms —
+            # nunca deixar a transição armada para sempre.
+            def _fire():
+                if self.transition.armed:
+                    self._diag_meta["b_timeout"] = True
+                    self.transition.mark_presented(self._now_ms())
+                    self.request_present()
+            QTimer.singleShot(750, _fire)
+
         def start_auto(self, mode, duration_ms):
             self._diag_begin(mode, duration_ms, manual=False)
+            # Primeiro paint (t=0, relógio armado) re-renderiza os
+            # dois lados: se o PVW estava frio/preto, o custo cai
+            # ANTES de o fade andar — nada de misturar p/ preto
+            # (vídeo que sai perdendo a cor).
+            self._force_render = {"a": True, "b": True}
+            self._await_b_warm = not self.side_warm("b")
+            self._b_ready_to_start = not self._await_b_warm
             self.transition.start_auto(mode, duration_ms, self._now_ms())
+            self._arm_watchdog()
             self.request_present()
 
-        def start_manual(self, mode):
+        def start_manual(self, mode, duration_ms=0):
             if self._diag_capture is None:
-                self._diag_begin(mode, 0, manual=True)
+                self._diag_begin(mode, duration_ms, manual=True)
+            self._force_render = {"a": True, "b": True}
             self.transition.start_manual(mode)
             self.request_present()
 
@@ -8563,9 +8833,13 @@ if COMP_GL_OK:
 
         def release_manual(self, duration_ms):
             self.transition.release(self._now_ms(), duration_ms)
+            self._await_b_warm = False
+            self._b_ready_to_start = True
+            self._arm_watchdog()
             self.request_present()
 
         def finish_now(self):
+            self._await_b_warm = False
             ev = self.transition.finish_now()
             self._diag_end(ev == "completed")
             if ev == "completed":
@@ -8574,6 +8848,7 @@ if COMP_GL_OK:
             self.request_present()
 
         def cancel_transition(self):
+            self._await_b_warm = False
             ev = self.transition.cancel()
             self._diag_end(False)
             self._emit_progress(0.0)
@@ -8616,20 +8891,30 @@ if COMP_GL_OK:
                     ctx.aboutToBeDestroyed.connect(self._on_context_destroyed)
                 except Exception:
                     pass
-                self._mix.ensure()
-                self._make_fbos(self._canvas)
-                self._ensure_render_contexts()
+                self._mix.ensure()          # shader+VAO+VBO+uniforms
+                self._make_fbos(self._canvas)   # FBOs A/B/mix
+                self._ensure_render_contexts()  # contextos dos 2 decks
+                for side in ("a", "b"):     # stills pendentes já sobem
+                    self._upload_still(side)
                 self._gl_ready = True
                 self._failed = False
                 self._force_render = {"a": True, "b": True}
                 try:
+                    self._warm_timer.setInterval(
+                        max(16, int(round(self.ideal_interval_ms() * 2))))
+                    self._warm_timer.start()
+                except Exception:
+                    pass
+                try:
                     gl = ctx.functions()
                     ver = gl.glGetString(0x1F02)   # GL_VERSION
                     ren = gl.glGetString(0x1F01)   # GL_RENDERER
-                    print(f"[compositor] GL {ver} · {ren} · "
+                    self._gl_info = f"GL {ver} · {ren}"
+                    print(f"[compositor] {self._gl_info} · "
                           f"canvas {self._canvas[0]}x{self._canvas[1]}")
                 except Exception:
                     print("[compositor] GL pronto")
+                self.request_present()
             except Exception as e:
                 self._fail(f"initializeGL: {e}")
 
@@ -8716,7 +9001,12 @@ if COMP_GL_OK:
             self._fbo = {"a": None, "b": None, "mix": None}
             self._still_tex = {"a": None, "b": None}
             self._still_pending = dict(self._stills)
+            self._side_last_render_ms = {"a": None, "b": None}
             self._gl_ready = False
+            try:
+                self._warm_timer.stop()
+            except Exception:
+                pass
 
         def shutdown(self):
             try:
@@ -8732,12 +9022,20 @@ if COMP_GL_OK:
             except Exception as e:
                 print("[compositor] shutdown:", e)
             self._gl_ready = False
+            try:
+                self._warm_timer.stop()
+            except Exception:
+                pass
 
         def _fail(self, msg):
             if self._failed:
                 return
             self._failed = True
             self._gl_ready = False
+            try:
+                self._warm_timer.stop()
+            except Exception:
+                pass
             print("[compositor] FALHA:", msg)
             QTimer.singleShot(0, lambda m=str(msg): self.failed.emit(m))
 
@@ -8750,17 +9048,33 @@ if COMP_GL_OK:
                 interval = now - self._last_swap_ms
                 if self._continuous or self.transition.active:
                     self._swap_intervals.append(interval)
-                    if self._diag_capture is not None:
-                        self._diag_capture.append(interval)
                     # swap perdido: intervalo >> 1 frame da tela
                     if interval > 1.5 * self.ideal_interval_ms():
                         self.stats["missed"] += 1
+            # Intervalos da transição: só entre quadros DELA. O
+            # intervalo desde o último quadro de repouso (antes do
+            # clique) não é engasgo do fade e poluía o diagnóstico.
+            if self._diag_capture is not None:
+                if self._diag_last_swap_ms is not None:
+                    self._diag_capture.append(now - self._diag_last_swap_ms)
+                self._diag_last_swap_ms = now
             self._last_swap_ms = now
             for ctx in list(self._render_ctx.values()):
                 try:
                     ctx.report_swap()
                 except Exception:
                     pass
+            # v3.2.0: relógio do fade começa no 1º quadro composto
+            # apresentado com o PVW quente (t=0 já foi à tela).
+            if self.transition.armed and self._b_ready_to_start:
+                if self._diag_capture is not None:
+                    t0 = float(self._diag_meta.get("t0") or now)
+                    if self._diag_meta.get("first_presented_ms") is None:
+                        self._diag_meta["first_presented_ms"] = int(now - t0)
+                    if self._await_b_warm:
+                        self._diag_meta["b_wait_ms"] = int(now - t0)
+                self._await_b_warm = False
+                self.transition.mark_presented(now)
             if self._continuous or self.transition.active:
                 self.update()
 
@@ -8779,26 +9093,34 @@ if COMP_GL_OK:
             if old is not None:
                 old.destroy()
 
-        def _render_side(self, side):
-            """Renderiza o deck do lado p/ seu FBO se há quadro novo."""
+        def _render_side(self, side, warm_force=False):
+            """Renderiza o deck do lado p/ seu FBO.
+
+            Quadro novo do mpv → renderiza. Sem quadro novo, só
+            re-renderiza se forçado (load/troca/TAKE) ou no tick de
+            aquecimento em repouso (meia taxa): o caminho
+            hwdec→GL nunca esfria, sem custo de render cheio parado.
+            Devolve True se renderizou neste paint.
+            """
             deck = self._decks.get(side)
             if deck is None or getattr(deck, "player", None) is None:
-                return
+                return False
             ctx = self._render_ctx.get(id(deck))
             if ctx is None:
                 self._create_render_ctx(deck)
                 ctx = self._render_ctx.get(id(deck))
                 if ctx is None:
-                    return
+                    return False
             fbo = self._fbo.get(side)
             if fbo is None:
-                return
+                return False
             try:
                 has_frame = bool(ctx.update())
             except Exception:
                 has_frame = True
-            if not has_frame and not self._force_render.get(side):
-                return
+            if not has_frame and not self._force_render.get(side) \
+                    and not warm_force:
+                return False
             self._force_render[side] = False
             ctx.render(
                 opengl_fbo={
@@ -8810,6 +9132,10 @@ if COMP_GL_OK:
                 flip_y=True,
                 block_for_target_time=False,
             )
+            self._side_render_count[side] = \
+                int(self._side_render_count.get(side) or 0) + 1
+            self._side_last_render_ms[side] = self._now_ms()
+            return True
 
         def paintGL(self):
             if self._failed:
@@ -8832,19 +9158,27 @@ if COMP_GL_OK:
                 self._make_fbos(self._pending_canvas)
                 self._pending_canvas = None
                 # stills precisam re-upload? Não: textura é própria.
-            # t do relógio/fader — nunca de contagem de frames
+            self._paint_seq += 1
+            # t do relógio/fader — nunca de contagem de frames.
+            # Progresso (áudio/UI do Studio) só DEPOIS de desenhar:
+            # nada de trabalho de GUI/mpv antes do quadro sair.
             t, event = self.transition.tick(self._now_ms())
-            self._emit_progress(t)
-            if event == "completed":
-                self._diag_end(True)
-                QTimer.singleShot(0, lambda: self.finished.emit(True))
-            elif event == "returned":
-                self._diag_end(False)
-                QTimer.singleShot(0, lambda: self.finished.emit(False))
+            # Em repouso, lado sem quadro novo re-renderiza em meia
+            # taxa (paint sim, paint não) p/ nunca esfriar.
+            warm_tick = (not self.transition.active
+                         and self._paint_seq % 2 == 0)
+            rendered = {}
             for side in ("a", "b"):
                 self._upload_still(side)
                 if self._stills.get(side) is None:
-                    self._render_side(side)
+                    rendered[side] = self._render_side(
+                        side, warm_force=warm_tick)
+                else:
+                    rendered[side] = self._still_tex.get(side) is not None
+            if self._await_b_warm and rendered.get("b"):
+                # PVW renderizou neste quadro t=0: ao apresentar,
+                # o relógio pode começar (frameSwapped).
+                self._b_ready_to_start = True
             w_a, w_b, _alpha = fader_weights(self.transition.mode, t)
             uv_a, flip_a = self.side_uv("a")
             uv_b, flip_b = self.side_uv("b")
@@ -8867,6 +9201,13 @@ if COMP_GL_OK:
                 (1.0, 1.0, 0.0, 0.0), (1.0, 1.0, 0.0, 0.0),
                 0.0, 0.0, 0.0, vw, vh,
             )
+            self._emit_progress(t)
+            if event == "completed":
+                self._diag_end(True)
+                QTimer.singleShot(0, lambda: self.finished.emit(True))
+            elif event == "returned":
+                self._diag_end(False)
+                QTimer.singleShot(0, lambda: self.finished.emit(False))
 
     class CompTextureWidget(QOpenGLWidget):
         """Desenha uma textura do compositor (mix no telão, lado B
@@ -8891,7 +9232,7 @@ if COMP_GL_OK:
 
         def initializeGL(self):
             try:
-                self._mix.ensure()
+                self._mix.ensure()   # inclui uniforms pré-resolvidos
             except Exception as e:
                 print("[compositor] textura initializeGL:", e)
 
@@ -9065,6 +9406,8 @@ class StudioWindow(QMainWindow):
             # vo=libmpv recusado: recria os decks no caminho wid.
             print("[compositor] decks render API indisponíveis — fallback wid")
             self._comp_enabled = False
+            self._comp_fallback_reason = \
+                "decks render API indisponíveis (vo=libmpv recusado)"
             for _attr, _surf, _name, _muted in (
                     ("pvw", self.pvw_surface, "PVW", True),
                     ("pgm", self.pgm_surface, "PGM", False)):
@@ -9116,6 +9459,12 @@ class StudioWindow(QMainWindow):
                 print("[compositor] setup falhou — fallback:", e)
                 self._comp_fallback(f"setup: {e}")
 
+        self._update_engine_status()
+        if not self._comp_active:
+            self._comp_log(
+                f"abriu em fallback: {self._comp_fallback_reason} "
+                f"(MPV_OK={MPV_OK} erro={globals().get('MPV_ERROR', '')} "
+                f"COMP_GL_OK={COMP_GL_OK})")
         self._connect()
         self._shortcuts()
         self._populate_monitors()
@@ -9258,6 +9607,14 @@ class StudioWindow(QMainWindow):
         for key, attr, kind in self._OPERATOR_WIDGETS:
             if key not in cfg:
                 continue
+            if key == "fade_ms":
+                # Migração v3.2.0: config antiga salvou a barra em
+                # 0 (slider permitia). 0/inválido volta p/ 500 ms e
+                # a UI passa a mostrar o valor real usado.
+                cfg = dict(cfg)
+                _san = sanitize_fade_ms(cfg.get(key))
+                self._fade_ms_migrated = (_san != cfg.get(key))
+                cfg[key] = _san
             w = getattr(self, attr, None)
             if w is None:
                 continue
@@ -9286,6 +9643,8 @@ class StudioWindow(QMainWindow):
         # efeitos que os sinais fariam, aplicados uma vez e sem ruído:
         try:
             self.ppt_speed_lbl.setText(f"{int(self.ppt_speed.value())} ms")
+            if getattr(self, "_fade_ms_migrated", False):
+                self._save_operator_settings()  # grava a migração já
         except Exception:
             pass
         try:
@@ -9514,12 +9873,13 @@ class StudioWindow(QMainWindow):
             "No Studio/vMix: a barra ao lado define a duração do TAKE (FADE/DIP)."
         )
         self.ppt_speed = QSlider(Qt.Horizontal)
-        self.ppt_speed.setRange(0, 1000)
-        self.ppt_speed.setValue(500)
+        # v3.2.0: mínimo 100 ms — barra em 0 degenerava o FADE
+        self.ppt_speed.setRange(FADE_MIN_MS, FADE_MAX_MS)
+        self.ppt_speed.setValue(FADE_DEFAULT_MS)
         self.ppt_speed.setFixedWidth(160)
         self.ppt_speed.setFixedHeight(16)
         self.ppt_speed.setToolTip(
-            "Duração do fade (0–1000 ms)\n"
+            "Duração do fade (100–1000 ms)\n"
             "• Modo PPT: transição entre slides\n"
             "• Studio/vMix: duração do TAKE quando TRANSIÇÃO = FADE ou DIP\n"
             "CUT (botão) continua sempre corte seco"
@@ -12222,7 +12582,7 @@ class StudioWindow(QMainWindow):
             try:
                 if media_kind(path) == "video":
                     # pré-buffer no PVW antes de ir ao ar (arquivos grandes)
-                    self.pvw.warm_buffer(min_secs=2.5, timeout_ms=2200)
+                    self.pvw.warm_buffer(min_secs=2.5)
             except Exception as e:
                 print("[inputs warm]", e)
             self._inputs_schedule_format("pvw", aspect)
@@ -14367,6 +14727,8 @@ class StudioWindow(QMainWindow):
         """Salva em segundo plano a cada ~4s se houver mudanças (inclusive vazio)."""
         if not self._dirty:
             return
+        if getattr(self, "transition_running", False):
+            return  # serializar+gravar JSON não cai no meio do fade
         try:
             path = self._autosave_path or str(self._projects_dir() / "autosave_a_media_presenter.json")
             self._autosave_path = path
@@ -15548,8 +15910,12 @@ class StudioWindow(QMainWindow):
             self.pvw_path = path
             self.pvw_kind = "video"
             try:
-                # aquecimento assíncrono — não trava o clique
-                QTimer.singleShot(30, lambda: self.pvw.warm_buffer(min_secs=2.0, timeout_ms=1800))
+                # readahead sem bloquear/pausar (v3.2.0); PVW vivo
+                # tocando é quem mantém o decoder quente
+                self.pvw.warm_buffer(min_secs=2.0)
+                comp = getattr(self, "_comp_widget", None)
+                if comp is not None and self._comp_active:
+                    comp.note_media_changed("b")
             except Exception as e:
                 print("[StudioWindow.load_pvw]", e)
             self.pvw_file.setText(Path(path).name)
@@ -15689,25 +16055,29 @@ class StudioWindow(QMainWindow):
             self._studio_end_op(120)
 
     def _vmix_fade_duration_ms(self):
-        """Duração do TAKE (FADE/DIP) no Studio/vMix.
+        """Duração efetiva do TAKE (FADE/DIP) no Studio/vMix.
 
-        Prioridade: barra Fade do topo (ppt_speed), compartilhada com o Modo PPT.
-        Fallback: duration_spin da coluna TRANSIÇÃO.
-        Isolado — não altera _start_ppt_fade nem FTB.
+        Fonte única: barra Fade do topo (ppt_speed), compartilhada
+        com o Modo PPT. v3.2.0: nunca 0 — valor inválido/zero vira
+        o padrão 500 ms e o slider/label são corrigidos p/ mostrar
+        o valor real usado (sem divergência UI × animação).
         """
         try:
             if hasattr(self, "ppt_speed") and self.ppt_speed is not None:
                 v = int(self.ppt_speed.value())
-                # 0 ms na barra = corte efetivo; mínimo prático 50 para fade visível
-                if v <= 0:
-                    return 50
-                return max(50, min(3000, v))
+                eff = sanitize_fade_ms(v)
+                if eff != v:
+                    self.ppt_speed.blockSignals(True)
+                    self.ppt_speed.setValue(eff)
+                    self.ppt_speed.blockSignals(False)
+                    try:
+                        self.ppt_speed_lbl.setText(f"{eff} ms")
+                    except Exception:
+                        pass
+                return eff
         except Exception as e:
             print("[vmix fade ms ppt_speed]", e)
-        try:
-            return max(100, min(3000, int(self.duration_spin.value())))
-        except Exception:
-            return 800
+        return FADE_DEFAULT_MS
 
     def _studio_begin_op(self, name="op", min_gap=0.12):
         """Anti-reentrada com timeout — nunca deixa CUT/TAKE mortos."""
@@ -16638,7 +17008,9 @@ class StudioWindow(QMainWindow):
         try:
             if seek_in:
                 in_ms = self._get_marks(self.pvw_path).get("in") or 0
-                self.pvw.set_time(int(in_ms))
+                # seek suave (keyframe): loop do Preview não precisa
+                # de frame exato e não pode travar o decoder
+                self.pvw.set_time(int(in_ms), exact=False)
             self._apply_pvw_monitor_audio()
             self.pvw.play()
             return True
@@ -16652,16 +17024,21 @@ class StudioWindow(QMainWindow):
             return
         try:
             if not self.pvw.is_playing():
-                # acabou (eof) ou pausou sozinho: volta ao IN e segue
                 if self.pvw.ended():
                     self._pvw_live_start(seek_in=True)
+                else:
+                    # v3.2.0: algo pausou o PVW vivo (warm antigo,
+                    # load, etc.) — religa sem seek. Pausa MANUAL do
+                    # operador já barra em _pvw_should_live().
+                    self._apply_pvw_monitor_audio()
+                    self.pvw.play()
                 return
             marks = self._get_marks(self.pvw_path)
             out_ms = marks.get("out")
             pos = int(self.pvw.time() or 0)
             if out_ms and pos >= int(out_ms):
                 in_ms = marks.get("in") or 0
-                self.pvw.set_time(int(in_ms))
+                self.pvw.set_time(int(in_ms), exact=False)
         except Exception as e:
             log_rate_limited("pvw vivo tick", e)
 
@@ -16677,6 +17054,114 @@ class StudioWindow(QMainWindow):
         except Exception as e:
             print("[transicoes.log]", e)
 
+    def _comp_log(self, text):
+        """Erro/estado do compositor em arquivo p/ o Alan enviar."""
+        try:
+            import datetime as _dt
+            d = Path.home() / "Documents" / "A_Media_Presenter"
+            d.mkdir(parents=True, exist_ok=True)
+            stamp = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(d / "compositor.log", "a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] v{APP_VERSION} {text}\n")
+        except Exception as e:
+            print("[compositor.log]", e)
+
+    def _update_engine_status(self):
+        """Aviso PERSISTENTE do motor na barra de status (v3.2.0:
+        fallback nunca silencioso)."""
+        try:
+            lbl = getattr(self, "_engine_status_lbl", None)
+            if lbl is None:
+                lbl = QLabel("")
+                lbl.setMaximumWidth(460)
+                self.statusBar().addPermanentWidget(lbl)
+                self._engine_status_lbl = lbl
+            comp = getattr(self, "_comp_widget", None)
+            if getattr(self, "_comp_active", False) and comp is not None:
+                if getattr(comp, "_gl_ready", False):
+                    lbl.setText("Motor: COMPOSITOR")
+                    lbl.setStyleSheet("color:#46D369;font-weight:700;")
+                    lbl.setToolTip("Compositor permanente ativo "
+                                   "(libmpv render API). Botão DIAG p/ detalhes.")
+                else:
+                    lbl.setText("Motor: COMPOSITOR (iniciando…)")
+                    lbl.setStyleSheet("color:#F0A020;font-weight:700;")
+                    lbl.setToolTip("Aguardando contexto OpenGL; "
+                                   "TAKE usa o caminho clássico até ligar.")
+            else:
+                reason = getattr(self, "_comp_fallback_reason", "") or "desligado"
+                lbl.setText(f"⚠ Motor CLÁSSICO (fallback): {reason}")
+                lbl.setStyleSheet("color:#FF7043;font-weight:800;")
+                lbl.setToolTip(
+                    "O compositor estilo vMix/OBS NÃO está ativo; o fade "
+                    "usa o caminho clássico (mais lento). Motivo: "
+                    f"{reason}. Abra o DIAG e use 'Tentar compositor'. "
+                    "Log: Documentos/A_Media_Presenter/compositor.log")
+        except Exception as e:
+            print("[engine status]", e)
+
+    def _comp_retry(self):
+        """Tenta ligar o compositor de novo a partir do DIAG."""
+        if getattr(self, "_comp_active", False):
+            return True
+        if self.transition_running or getattr(self, "_comp_transition", False):
+            return False
+        self._comp_log("retry solicitado pelo operador (DIAG)")
+        pgm_path, pgm_kind = self.pgm_path, self.pgm_kind
+        pvw_path = self.pvw_path
+        pgm_ms = 0
+        try:
+            if self.pgm is not None:
+                pgm_ms = int(self.pgm.time() or 0)
+        except Exception:
+            pass
+        # decks render API novos (os atuais são wid do fallback)
+        for attr, surf, name, muted in (
+                ("pvw", self.pvw_surface, "PVW", True),
+                ("pgm", self.pgm_surface, "PGM", False)):
+            try:
+                old = getattr(self, attr)
+                if old is not None:
+                    old.release()
+            except Exception:
+                pass
+            try:
+                setattr(self, attr, MPVDeck(
+                    surf, name, muted=muted, no_audio=False,
+                    render_api=True))
+            except Exception as e:
+                setattr(self, attr, None)
+                self._comp_log(f"retry: deck {attr} falhou: {e}")
+        if (self.pgm is None or self.pvw is None
+                or getattr(self.pgm, "player", None) is None
+                or getattr(self.pvw, "player", None) is None):
+            self._comp_active = True   # p/ fallback recriar wid+recarregar
+            self._comp_fallback(
+                "retry: decks render API indisponíveis (vo=libmpv recusado)")
+            return False
+        self._comp_enabled = True
+        self._comp_fallback_reason = ""
+        try:
+            self._comp_setup()
+        except Exception as e:
+            self._comp_log(f"retry: setup falhou: {e}")
+            self._comp_fallback(f"retry setup: {e}")
+            return False
+        # recarrega mídia nos decks novos
+        try:
+            if pvw_path:
+                self.load_pvw(pvw_path)
+            if pgm_path and pgm_kind not in (None,):
+                self._do_cut_impl(pgm_path)
+                if pgm_kind == "video" and pgm_ms > 0 and self.pgm is not None:
+                    QTimer.singleShot(
+                        250, lambda ms=pgm_ms: self.pgm and self.pgm.set_time(ms))
+        except Exception as e:
+            print("[compositor retry reload]", e)
+        self._update_engine_status()
+        self._comp_log("retry: widgets criados, aguardando GL")
+        return True
+
     def diagnostics_text(self):
         """Texto fotografável do estado do fade/compositor."""
         comp = getattr(self, "_comp_widget", None)
@@ -16684,10 +17169,26 @@ class StudioWindow(QMainWindow):
         if getattr(self, "_comp_active", False) and comp is not None:
             lines.append("Motor: COMPOSITOR permanente (libmpv render API)")
             lines.append(f"Canvas: {comp._canvas[0]}x{comp._canvas[1]} · "
-                         f"GL pronto: {bool(comp._gl_ready)}")
+                         f"GL pronto: {bool(comp._gl_ready)}"
+                         + (f" · {comp._gl_info}" if getattr(comp, "_gl_info", "") else ""))
+            lines.append(f"Lados quentes: PGM há {comp.side_render_age_ms('a')} ms · "
+                         f"PVW há {comp.side_render_age_ms('b')} ms "
+                         f"(renders PGM {comp._side_render_count.get('a', 0)} · "
+                         f"PVW {comp._side_render_count.get('b', 0)})")
         else:
             reason = getattr(self, "_comp_fallback_reason", "") or "desligado"
             lines.append(f"Motor: CLÁSSICO (fallback) — motivo: {reason}")
+            lines.append("⚠ Sem compositor o fade usa o caminho clássico "
+                         "(preparação+holding = demora/desbotamento). "
+                         "Use 'Tentar compositor' abaixo.")
+        try:
+            cfg_ms = int(self.ppt_speed.value())
+            eff_ms = sanitize_fade_ms(cfg_ms)
+            mode_txt = str(self.transition_combo.currentText())
+        except Exception:
+            cfg_ms, eff_ms, mode_txt = -1, FADE_DEFAULT_MS, "?"
+        lines.append(f"Transição: {mode_txt} · barra Fade {cfg_ms} ms · "
+                     f"duração efetiva do TAKE {eff_ms} ms")
         lines.append(f"PVW vivo: {'ligado' if getattr(self, '_pvw_live_enabled', True) else 'desligado'}"
                      f" · PVW tocando: {bool(self.pvw and self.pvw.is_playing()) if getattr(self, 'pvw', None) else False}"
                      f" · PGM tocando: {bool(self.pgm and self.pgm.is_playing()) if getattr(self, 'pgm', None) else False}")
@@ -16717,13 +17218,28 @@ class StudioWindow(QMainWindow):
                     f"{'completou' if diag.get('completed') else 'voltou'} · "
                     f"parede {diag.get('wall_ms')}ms")
                 lines.append("  " + format_interval_summary(diag))
+                lines.append("  " + format_first_frames(diag))
+                lines.append(
+                    f"  motor {diag.get('engine')} · configurado "
+                    f"{diag.get('configured_ms')} ms · efetivo "
+                    f"{diag.get('duration_ms')} ms · clique→1º quadro "
+                    f"{diag.get('first_presented_ms')} ms · total "
+                    f"{diag.get('wall_ms')} ms")
+                lines.append(
+                    f"  PVW quente no TAKE: {diag.get('pvw_warm')} "
+                    f"(render há {diag.get('pvw_render_age_ms')} ms · "
+                    f"seek há {diag.get('pvw_seek_age_ms')} ms)"
+                    + (f" · espera PVW {diag.get('b_wait_ms')} ms"
+                       if diag.get('b_wait_ms') is not None else "")
+                    + (" · TIMEOUT esperando quadro" if diag.get('b_timeout') else ""))
                 lines.append(f"  render {float(diag.get('render_ms') or 0):.1f} "
                              f"ms/frame · perdidos na transição "
                              f"{diag.get('missed', 0)}")
             else:
                 lines.append("Última transição: nenhuma medida ainda "
                              "(faça um TAKE e volte aqui)")
-        lines.append("Log: Documentos/A_Media_Presenter/transicoes.log")
+        lines.append("Logs: Documentos/A_Media_Presenter/transicoes.log · "
+                     "compositor.log")
         return "\n".join(lines)
 
     def show_diagnostics(self):
@@ -16743,8 +17259,13 @@ class StudioWindow(QMainWindow):
             btn_row = QHBoxLayout()
             btn_refresh = QPushButton("Atualizar")
             btn_copy = QPushButton("Copiar texto")
+            btn_retry = QPushButton("Tentar compositor")
+            btn_retry.setToolTip(
+                "Recria os decks na render API e tenta ligar o "
+                "compositor de novo (erro vai p/ compositor.log)")
             btn_row.addWidget(btn_refresh)
             btn_row.addWidget(btn_copy)
+            btn_row.addWidget(btn_retry)
             btn_row.addStretch(1)
             lay.addLayout(btn_row)
             dlg._txt = txt
@@ -16757,6 +17278,9 @@ class StudioWindow(QMainWindow):
                 lambda: txt.setPlainText(self.diagnostics_text()))
             btn_copy.clicked.connect(
                 lambda: QApplication.clipboard().setText(txt.toPlainText()))
+            btn_retry.clicked.connect(
+                lambda: (self._comp_retry(),
+                         txt.setPlainText(self.diagnostics_text())))
             self._diag_dialog = dlg
         dlg._txt.setPlainText(self.diagnostics_text())
         dlg._timer.start()
@@ -16832,6 +17356,7 @@ class StudioWindow(QMainWindow):
         # ao caminho clássico sozinho, sem travar a abertura.
         QTimer.singleShot(3000, self._comp_watchdog)
         print("[compositor] widgets GL criados; aguardando contexto")
+        self._update_engine_status()
 
     def _comp_watchdog(self):
         comp = getattr(self, "_comp_widget", None)
@@ -16865,9 +17390,15 @@ class StudioWindow(QMainWindow):
             return
         print(f"[compositor] FALLBACK p/ caminho clássico: {reason}")
         self._comp_fallback_reason = str(reason or "desligado")
+        self._comp_log(
+            f"FALLBACK p/ clássico: {self._comp_fallback_reason} "
+            f"(MPV_OK={MPV_OK} erro={globals().get('MPV_ERROR', '')} "
+            f"COMP_GL_OK={COMP_GL_OK} "
+            f"gl={getattr(getattr(self, '_comp_widget', None), '_gl_info', '')})")
         self._comp_active = False
         self._comp_enabled = False
         self._comp_transition = False
+        self._comp_gl_logged = False
         comp = getattr(self, "_comp_widget", None)
         # estado atual p/ recarregar igual
         pgm_path, pgm_kind = self.pgm_path, self.pgm_kind
@@ -16947,16 +17478,20 @@ class StudioWindow(QMainWindow):
             print("[compositor fallback pgm]", e)
         try:
             self.statusBar().showMessage(
-                "Compositor desligado (fallback) — modo clássico ativo", 6000)
+                "⚠ Compositor desligado (fallback) — modo clássico "
+                f"ativo: {self._comp_fallback_reason}", 12000)
         except Exception:
             pass
+        self._update_engine_status()
 
     def _comp_eligible(self, target_kind):
         """A transição pode ir pelo compositor?"""
         if not getattr(self, "_comp_active", False):
             return False
         comp = getattr(self, "_comp_widget", None)
-        if comp is None or comp._failed:
+        if comp is None or comp._failed or not comp._gl_ready:
+            # GL ainda não ligou (watchdog 3 s): TAKE agora cairia
+            # num compositor sem quadro = demora/desbotamento.
             return False
         ok = (None, "video", "image", "pdf", "slide")
         return self.pgm_kind in ok and target_kind in ok
@@ -16994,7 +17529,23 @@ class StudioWindow(QMainWindow):
         comp = self._comp_widget
         self._comp_transition = True
         self._fader_pending_mode = str(mode or "FADE").upper()
-        self._fader_pending_ms = int(duration_ms or 500)
+        # duração efetiva nunca 0 (barra em zero = sintoma do Alan)
+        duration_ms = sanitize_fade_ms(duration_ms) \
+            if self._fader_pending_mode in ("FADE", "DIP") \
+            else int(duration_ms or FADE_DEFAULT_MS)
+        self._fader_pending_ms = int(duration_ms)
+        try:
+            seek_age = None
+            last_seek = float(getattr(self.pvw, "_last_seek_mono", 0) or 0)
+            if last_seek:
+                seek_age = int((time.monotonic() - last_seek) * 1000)
+            comp.set_diag_context({
+                "configured_ms": int(self.ppt_speed.value()),
+                "displayed_ms": int(self.ppt_speed.value()),
+                "pvw_seek_age_ms": seek_age,
+            })
+        except Exception:
+            pass
         self._fader_was_manual = bool(manual)
         self.transition_target_path = path
         # áudio: PVW entra do IN tocando em volume 0 (crossfade)
@@ -17003,14 +17554,17 @@ class StudioWindow(QMainWindow):
         self._transition_started_ts = time.time()
         self._transition_prev_pgm = self.pgm_path
         self.transition_phase = "compositor"
-        self.trans_state.setText(
-            f"→ {self._fader_pending_mode} • {int(duration_ms)} ms")
         self._fader_audio_begin(path)
-        self._fader_set_ui(0.0)
         if manual:
-            comp.start_manual(self._fader_pending_mode)
+            comp.start_manual(self._fader_pending_mode, duration_ms)
         else:
             comp.start_auto(self._fader_pending_mode, duration_ms)
+        # Cosmético (label/alavanca) depois dos primeiros quadros:
+        # nada de GUI entre o clique e o fade andar.
+        _label = f"→ {self._fader_pending_mode} • {int(duration_ms)} ms"
+        QTimer.singleShot(50, lambda: self.trans_state.setText(_label))
+        if not manual:
+            QTimer.singleShot(50, lambda: self._fader_set_ui(0.0))
         print(f"[compositor] transição {self._fader_pending_mode} "
               f"{duration_ms}ms manual={manual}")
 
@@ -17046,9 +17600,17 @@ class StudioWindow(QMainWindow):
             diag = comp.last_transition_diag if comp is not None else None
             if diag:
                 self._transition_log(
-                    f"compositor {diag.get('mode')} {diag.get('duration_ms')}ms"
+                    f"compositor {diag.get('mode')} "
+                    f"configurado={diag.get('configured_ms')}ms "
+                    f"efetivo={diag.get('duration_ms')}ms"
                     f"{' manual' if diag.get('manual') else ''} "
                     f"{'completou' if diag.get('completed') else 'voltou'} · "
+                    f"clique→1ºquadro={diag.get('first_presented_ms')}ms · "
+                    f"total={diag.get('wall_ms')}ms · "
+                    f"PVWquente={diag.get('pvw_warm')} "
+                    f"(renderHá={diag.get('pvw_render_age_ms')}ms "
+                    f"seekHá={diag.get('pvw_seek_age_ms')}ms) · "
+                    + format_first_frames(diag) + " · "
                     + format_interval_summary(diag)
                     + f" · render {float(diag.get('render_ms') or 0):.1f}ms"
                     f" · perdidos {diag.get('missed', 0)}"
@@ -17112,7 +17674,7 @@ class StudioWindow(QMainWindow):
         try:
             if self.pvw is not None and prev_kind == "video":
                 in_ms = self._get_marks(prev_path).get("in") or 0
-                self.pvw.set_time(int(in_ms))
+                self.pvw.set_time(int(in_ms), exact=False)
                 if self._pvw_should_live():
                     # segue vivo no Preview, pronto p/ voltar sem engasgo
                     self.pvw.play()
@@ -17154,6 +17716,24 @@ class StudioWindow(QMainWindow):
         comp = getattr(self, "_comp_widget", None)
         if comp is None or not self._comp_active:
             return
+        if self._comp_transition:
+            # Durante o fade: só pacing. Leitura de hwdec (propriedade
+            # síncrona do mpv), stats e loop do PVW ficam p/ depois —
+            # nada pesado entre os quadros da transição.
+            try:
+                comp.set_continuous(True)
+            except Exception:
+                pass
+            return
+        try:
+            comp.sync_media_keys()
+        except Exception:
+            pass
+        if comp._gl_ready and not getattr(self, "_comp_gl_logged", False):
+            self._comp_gl_logged = True
+            self._comp_log(f"compositor ATIVO · {comp._gl_info} · "
+                           f"canvas {comp._canvas[0]}x{comp._canvas[1]}")
+            self._update_engine_status()
         try:
             playing = False
             for deck in (self.pgm, self.pvw):
@@ -17343,9 +17923,11 @@ class StudioWindow(QMainWindow):
                             and self.pvw.is_playing())
                 state["live"] = live
                 if not live:
-                    self.pvw.set_time(self._fader_marks_in_ms(target))
-                self.pvw.set_muted(False)
-                self.pvw.set_volume(0)
+                    self.pvw.set_time(self._fader_marks_in_ms(target),
+                                      exact=False)
+                # cadeia de áudio já quente em volume 0 (sem mute):
+                # a rampa é só volume, sem reabrir saída no TAKE
+                self.pvw.set_output_volume(0)
                 if not live:
                     self.pvw.play()
                 state["cross"] = True
@@ -17366,13 +17948,13 @@ class StudioWindow(QMainWindow):
             st["last_out"] = vol_out
             try:
                 if getattr(self, "pgm", None) is not None:
-                    self.pgm.set_volume(vol_out)
+                    self.pgm.set_output_volume(vol_out)
             except Exception as e:
                 print("[fader audio pgm]", e)
         if st.get("cross") and st.get("last_in") != vol_in:
             st["last_in"] = vol_in
             try:
-                self.pvw.set_volume(vol_in)
+                self.pvw.set_output_volume(vol_in)
             except Exception as e:
                 print("[fader audio pvw]", e)
 
@@ -17392,7 +17974,7 @@ class StudioWindow(QMainWindow):
                 cfg = st.get("cfg")
                 if cfg is None:
                     cfg = float(self._configured_transition_volume())
-                self.pgm.set_volume(int(round(cfg)))
+                self.pgm.set_output_volume(int(round(cfg)))
         except Exception:
             pass
         if st.get("cross") and not st.get("live"):
@@ -17419,7 +18001,7 @@ class StudioWindow(QMainWindow):
         st = getattr(self, "_fader_audio_state", None) or {}
         if st.get("cross"):
             try:
-                self.pvw.set_volume(0)
+                self.pvw.set_output_volume(0)
                 self.pvw.pause()
             except Exception as e:
                 print("[fader commit pvw]", e)
@@ -17509,6 +18091,14 @@ class StudioWindow(QMainWindow):
     def _fader_on_finished(self, completed):
         if getattr(self, "transition_phase", "") != "gpu_fader":
             return
+        try:
+            total = int((time.time() - float(
+                getattr(self, "_transition_started_ts", 0) or time.time())) * 1000)
+            self._transition_log(
+                f"CLÁSSICO gpu_fader fim completou={bool(completed)} "
+                f"total={total}ms efetivo={getattr(self, '_fader_pending_ms', '?')}ms")
+        except Exception:
+            pass
         path = self.transition_target_path
         prev = getattr(self, "_transition_prev_pgm", None)
         self.transition_running = False
@@ -17641,6 +18231,8 @@ class StudioWindow(QMainWindow):
         if not prev or not path:
             return self._do_cut(path)
         mode = str(transition or "FADE").upper()
+        if mode in ("FADE", "DIP"):
+            duration_ms = sanitize_fade_ms(duration_ms)
         if mode in ("FADE", "DIP") and self._comp_eligible(media_kind(path)):
             if self._comp_transition:
                 self._comp_widget.finish_now()
@@ -17654,6 +18246,11 @@ class StudioWindow(QMainWindow):
                     eng.finish_now()
                     return
                 if eng.prepare(prev, path, mode):
+                    self._transition_log(
+                        f"CLÁSSICO gpu_fader {mode} "
+                        f"configurado={int(self.ppt_speed.value())}ms "
+                        f"efetivo={int(duration_ms)}ms "
+                        f"motivo_fallback={self._comp_fallback_reason or 'não elegível'}")
                     self._vlc_begin_op()
                     self.transition_running = True
                     self._transition_started_ts = time.time()
@@ -17679,6 +18276,12 @@ class StudioWindow(QMainWindow):
         prev = getattr(self, "pgm_path", None)
         if not prev or not path:
             return self._do_cut(path)
+        duration_ms = sanitize_fade_ms(duration_ms)
+        self._transition_log(
+            f"CLÁSSICO legacy {str(transition).upper()} "
+            f"configurado={int(self.ppt_speed.value())}ms "
+            f"efetivo={int(duration_ms)}ms "
+            f"motivo_fallback={self._comp_fallback_reason or 'não elegível'}")
         try:
             self._vlc_begin_op()
             self.transition_running = True
@@ -17779,6 +18382,14 @@ class StudioWindow(QMainWindow):
             self.transition_timer.stop()
             path = self.transition_target_path
             self.transition_running = False
+            try:
+                total = int((time.time() - float(
+                    getattr(self, "_transition_started_ts", 0) or time.time())) * 1000)
+                self._transition_log(
+                    f"CLÁSSICO legacy fim fase={self.transition_phase} "
+                    f"total={total}ms")
+            except Exception:
+                pass
             self._vlc_end_op(100)
             self.trans_state.setText("")
             self.set_live_status("LIVE")
@@ -18199,12 +18810,12 @@ class StudioWindow(QMainWindow):
             self._comp_tick_housekeeping()
         except Exception:
             pass
+        if self.transition_running or self.ftb_running:
+            return
         try:
             self._inputs_update_vu_badges()
         except Exception:
             pass
-        if self.transition_running or self.ftb_running:
-            return
         # libera flag de seek se o usuário não está mais segurando a timeline
         try:
             if not self.slider.isSliderDown():
@@ -18496,6 +19107,8 @@ class StudioWindow(QMainWindow):
           2) Loopback WASAPI (o que sai no alto-falante)
           3) MPV af-metadata (astats)
         """
+        if getattr(self, "transition_running", False):
+            return  # VU (mpv props/file probe) fora do fade
         eng = getattr(self, "_vu_engine", None)
         eng_lvl = None
         try:
@@ -19287,7 +19900,7 @@ class StudioWindow(QMainWindow):
         self.ppt_fade_target = (path, novo_row)
         self.ppt_fade_phase = "out"
         self.ppt_fade_current = 0
-        ms = max(120, int(self.ppt_speed.value()))
+        ms = sanitize_fade_ms(self.ppt_speed.value())
         self.ppt_fade_steps = max(8, ms // 30)
         self.trans_state.setText("→ FADE PPT")
         self.ppt_fade_timer.start(30)
